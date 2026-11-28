@@ -158,6 +158,30 @@ struct TeamTests {
               "opting out stops automatic sharing")
         check(!membership.shouldAutoShare(sessionFile: "new.md", sessionDate: after),
               "a membership with no join date shares nothing automatically")
+
+        // The hold before sharing, and keeping a meeting private.
+        var held = membership
+        held.joinedAt = joined
+        let ready = after.addingTimeInterval(3600)
+        check(held.hold(sessionFile: "new.md", sessionDate: after, now: ready)
+              && held.pending?["new.md"] == ready.addingTimeInterval(TeamMembership.shareHold),
+              "finished notes wait out the hold before sharing")
+        check(!held.hold(sessionFile: "new.md", sessionDate: after, now: ready.addingTimeInterval(60)),
+              "a meeting already waiting keeps its original time")
+        check(held.dueToShare(now: ready.addingTimeInterval(60)).isEmpty
+              && held.dueToShare(now: ready.addingTimeInterval(TeamMembership.shareHold)) == ["new.md"],
+              "a held meeting is due only when the hold is over")
+        held.keepPrivate(sessionFile: "new.md")
+        check(held.pending?["new.md"] == nil && held.isPrivate(sessionFile: "new.md")
+              && !held.shouldAutoShare(sessionFile: "new.md", sessionDate: after)
+              && !held.hold(sessionFile: "new.md", sessionDate: after, now: ready),
+              "Keep private ends the hold and the meeting never shares on its own")
+        var live = membership
+        live.joinedAt = joined
+        live.keepPrivate(sessionFile: "live.md")
+        check(!live.hold(sessionFile: "live.md", sessionDate: after, now: ready),
+              "a meeting marked private while live is never held for sharing")
+        check(!membership.isPrivate(sessionFile: "new.md"), "a meeting is not private by default")
         let legacy = Data(#"{"teamID":"TEAMabcdefghijklmnopqr","secret":"s","teamName":"Acme","memberName":"Ana","memberID":"m","shared":{},"apiBaseURL":"a","pageBaseURL":"p"}"#.utf8)
         check((try? JSONDecoder().decode(TeamMembership.self, from: legacy))?.sharesAutomatically == true,
               "a membership file without the new fields still loads")

@@ -484,6 +484,8 @@ final class LiveSessionViewModel {
         }
 
         isDemo = false
+        // The team Private switch is per meeting.
+        UserDefaults.standard.removeObject(forKey: "teamPrivateMeeting")
         let resolvedLanguage = (settings?.meetingLanguage ?? MeetingLanguageSelection.current).resolved()
         preCallContext = context
         // Untimed call + a default length in Settings = the user wants the
@@ -942,6 +944,15 @@ final class LiveSessionViewModel {
         AdaptiveThresholds.processSessionFeedback(nudges)
 
         saveSession()
+        // The live Private switch (team members): this meeting's notes stay
+        // off the team page. TeamSpace listens; the switch resets per meeting.
+        if UserDefaults.standard.bool(forKey: "teamPrivateMeeting") {
+            UserDefaults.standard.removeObject(forKey: "teamPrivateMeeting")
+            if let savedPath {
+                NotificationCenter.default.post(name: Notification.Name("MeetMouse.meetingSavedPrivate"),
+                                                object: nil, userInfo: ["path": savedPath])
+            }
+        }
 
         // Counts toward the free tier's weekly allowance. Same emptiness
         // guard as the transcript itself: a mis-click session with no words

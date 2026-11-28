@@ -2655,3 +2655,16 @@ the AMI meetings but it was trained on that corpus, and it collapsed the scripte
 voice, so it is not the pick. callhome tracks 7 speakers, dihard3 10. Caveat: three meetings and
 one scripted call is a small sample, and none is a compressed Zoom/Meet stream.
 
+## 2026-11-28: Team notes: a Private switch and a 10-minute hold (default stays shared)
+
+A customer objected that every member's notes go to the team page. Noah keeps default-on sharing
+(2026-11-26) and approved two additions. (1) A Private switch on the live meeting
+(`TeamPrivateToggle`, a per-meeting UserDefaults flag the session clears at start; at save the
+session posts `MeetMouse.meetingSavedPrivate` and TeamSpace adds the file to `excluded`).
+(2) Finished notes no longer upload at once: `TeamMembership.hold` records `pending[file]` =
+now + 10 min, the meeting page shows the countdown with Keep private / Share now, and the upload
+runs when the hold ends (holds survive a restart; one whose time passed while the app was closed
+shares at the next launch). Before this the only way to keep one meeting off the page was to
+remove it after it had already been shared. Not done: private-by-default for one-on-ones, which
+needs speaker counts we do not trust yet.
+
