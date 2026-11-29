@@ -2668,3 +2668,21 @@ shares at the next launch). Before this the only way to keep one meeting off the
 remove it after it had already been shared. Not done: private-by-default for one-on-ones, which
 needs speaker counts we do not trust yet.
 
+## 2026-11-29: Code review fixes on the final pass, notes retry and archive
+
+A review of the branch found, and this commit fixes: a voice the final pass newly separated was
+labeled "Them N" with N inside the diarizer's own slot range, so renaming it saved another
+person's voice clip under the new name (new voices are now numbered above the diarizer's slots);
+a pass longer than the notes wait was discarded because `generateReview` replaces
+`reviewGenerationID` (the ended meeting is now identified by `sessionToken`); a merge the user
+made was undone by the one-cluster-per-name rule (names on more than one slot may keep several
+clusters); the transcript pane kept old labels after a stop-time publish (turns rebuild when not
+live); a meeting whose session moved on could end with no recap (the basic recap is written to
+the file at Stop, before anything waits); queued notes were not retried when a later meeting
+ended and a backfill left its local model loaded (both fixed; an entry with no AI set up is
+dropped); the previous meeting's pass kept running at high priority into the next meeting (now
+utility priority and cancelled at the next start); archives could outlive a quit (discarded on
+termination, and leftovers are judged by the writing pid, not only age); and non-16 kHz chunks
+were rounded one by one, running the archive clock fast (fraction carried). Still open: a pass
+cancelled by the next meeting leaves that meeting's saved transcript on live labels.
+

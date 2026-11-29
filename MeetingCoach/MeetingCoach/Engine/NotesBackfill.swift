@@ -47,10 +47,12 @@ enum NotesBackfill {
         }, forKey: defaultsKey)
     }
 
-    static func enqueue(_ path: String, defaults: UserDefaults = .standard) {
+    /// `justFailed`: the session's own attempt failed a moment ago, so the
+    /// first retry waits out the quick-retry delay instead of running at once.
+    static func enqueue(_ path: String, justFailed: Bool = false, defaults: UserDefaults = .standard) {
         var all = entries(defaults: defaults)
         guard all[path] == nil else { return }
-        all[path] = Entry()
+        all[path] = Entry(attempts: 0, lastAttempt: justFailed ? Date() : nil)
         store(all, defaults: defaults)
         mclog("[Notes] Queued for automatic retry: \(URL(fileURLWithPath: path).lastPathComponent)")
     }
@@ -142,7 +144,17 @@ enum NotesBackfill {
                 resolve(path, defaults: defaults)
                 continue
             }
-            guard await settings.prepareAI(ollamaManager: ollamaManager) else { break }
+            guard await settings.prepareAI(ollamaManager: ollamaManager) else {
+                // No AI set up at all: retrying cannot help, and the meeting
+                // already has its basic recap.
+                if !settings.usesCloudAI && settings.availableModels.isEmpty {
+                    resolve(path, defaults: defaults)
+                    continue
+                }
+                break
+            }
+            // A meeting may have started while the engine was coming up.
+            if !settings.usesCloudAI && meetingInProgress() { break }
 
             var all = entries(defaults: defaults)
             var entry = all[path] ?? Entry()
@@ -165,9 +177,19 @@ enum NotesBackfill {
                     detected: savedLanguage == nil && settings.notesLanguage == .meeting
                         ? TranscriptLanguageDetector.tally(saved.lineTexts).dominant : nil),
                 budget: budget)
+            // A local model loaded for this must not stay resident for the
+            // next meeting to find (the session's own notes release theirs).
+            let local = !settings.usesCloudAI
             do {
                 // The session's own review call (and its test seam).
-                let text = try await LiveSessionViewModel.completeReview(model, system, user)
+                let text: String
+                do {
+                    text = try await LiveSessionViewModel.completeReview(model, system, user)
+                } catch {
+                    if local { await LiveSessionViewModel.unloadModel(model) }
+                    throw error
+                }
+                if local { await LiveSessionViewModel.unloadModel(model) }
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw AIError.message("AI returned no notes.")
                 }

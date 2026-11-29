@@ -61,8 +61,16 @@ enum FinalSpeakerPass {
     ///
     /// Returns nil when the offline result should not replace the live one:
     /// it found no speech, or far less than the live model did.
+    ///
+    /// `shared` are names the user gave to more than one live voice (a merge):
+    /// any number of clusters may keep such a name, so the pass does not
+    /// undo the merge. `firstFreeSlot` is the lowest slot number a newly
+    /// separated voice may take; the diarizer passes one above its own
+    /// slots, because "`prefix` N" otherwise reads as its slot N-1 and a
+    /// later rename would save that slot's voice clip under the new name.
     static func relabel(offline: [ClusterSpan], live: [SpeakerSegment],
-                        labelPrefix: String) -> [SpeakerSegment]? {
+                        labelPrefix: String, shared mergedNames: Set<String> = [],
+                        firstFreeSlot: Int = 1) -> [SpeakerSegment]? {
         let spans = offline.filter { $0.end > $0.start }.sorted { $0.start < $1.start }
         guard !spans.isEmpty else { return nil }
         let offlineSpeech = spans.reduce(0.0) { $0 + ($1.end - $1.start) }
@@ -91,7 +99,8 @@ enum FinalSpeakerPass {
 
         var labelOf: [String: String] = [:]
         var taken = Set<String>()
-        for pair in pairs where labelOf[pair.cluster] == nil && !taken.contains(pair.label) {
+        for pair in pairs where labelOf[pair.cluster] == nil
+            && (!taken.contains(pair.label) || mergedNames.contains(pair.label)) {
             // A sliver of overlap is the live model's boundary error, not
             // evidence the two are the same voice.
             guard pair.seconds >= min(2, (speech[pair.cluster] ?? 0) * 0.2) else { continue }
@@ -101,7 +110,7 @@ enum FinalSpeakerPass {
 
         // Unlabeled clusters, most speech first, take the lowest free slot.
         let liveLabels = Set(live.map(\.speaker))
-        var slot = 1
+        var slot = max(1, firstFreeSlot)
         for cluster in speech.keys.sorted(by: { (speech[$0]!, $1) > (speech[$1]!, $0) })
         where labelOf[cluster] == nil {
             while taken.contains("\(labelPrefix) \(slot)") || liveLabels.contains("\(labelPrefix) \(slot)") {
@@ -168,6 +177,25 @@ final class SpeakerAudioArchive {
     /// Four hours. Past that the pass is skipped and live labels stand.
     static let maxSamples = Int(rate) * 60 * 60 * 4
     private static let prefix = "meetmouse-speakers-"
+    /// Fractional output sample carried between chunks at other rates, so
+    /// rounding each chunk on its own cannot run the file's clock fast.
+    private var carry = 0.0
+    /// Files this process is writing or reading, for `discardAll`.
+    private static let live = LiveArchives()
+
+    private final class LiveArchives: @unchecked Sendable {
+        private let lock = NSLock()
+        private var urls = Set<URL>()
+        func insert(_ url: URL) { lock.lock(); urls.insert(url); lock.unlock() }
+        func remove(_ url: URL) { lock.lock(); urls.remove(url); lock.unlock() }
+        func drain() -> Set<URL> { lock.lock(); defer { urls = []; lock.unlock() }; return urls }
+    }
+
+    /// Delete every archive this process still holds. Called when the app
+    /// quits, so call audio does not outlive it.
+    static func discardAll() {
+        for url in live.drain() { try? FileManager.default.removeItem(at: url) }
+    }
 
     let url: URL
     private var handle: FileHandle?
@@ -177,11 +205,15 @@ final class SpeakerAudioArchive {
     var seconds: TimeInterval { Double(samples) / Self.rate }
 
     init?(directory: URL = FileManager.default.temporaryDirectory) {
-        url = directory.appendingPathComponent(Self.prefix + UUID().uuidString + ".pcm")
+        // The pid lets the next launch tell a dead process's file from one a
+        // running copy of the app is still writing.
+        url = directory.appendingPathComponent(
+            Self.prefix + "\(ProcessInfo.processInfo.processIdentifier)-" + UUID().uuidString + ".pcm")
         guard FileManager.default.createFile(atPath: url.path, contents: nil,
                                              attributes: [.posixPermissions: 0o600]),
               let handle = try? FileHandle(forWritingTo: url) else { return nil }
         self.handle = handle
+        Self.live.insert(url)
     }
 
     /// Append a chunk. Audio at another rate is brought to 16 kHz by linear
@@ -190,7 +222,15 @@ final class SpeakerAudioArchive {
     /// need more than that.
     func append(_ chunk: [Float], rate: Double) {
         guard let handle, !overflowed, rate > 0, !chunk.isEmpty else { return }
-        let out = rate == Self.rate ? chunk : Self.resample(chunk, from: rate)
+        let out: [Float]
+        if rate == Self.rate {
+            out = chunk
+        } else {
+            carry += Double(chunk.count) * Self.rate / rate
+            let count = Int(carry)
+            carry -= Double(count)
+            out = Self.resample(chunk, count: count)
+        }
         guard samples + out.count <= Self.maxSamples else {
             overflowed = true
             return
@@ -206,10 +246,9 @@ final class SpeakerAudioArchive {
         }
     }
 
-    static func resample(_ chunk: [Float], from rate: Double) -> [Float] {
-        let count = Int((Double(chunk.count) * Self.rate / rate).rounded())
-        guard count > 0 else { return [] }
-        let step = rate / Self.rate
+    static func resample(_ chunk: [Float], count: Int) -> [Float] {
+        guard count > 0, !chunk.isEmpty else { return [] }
+        let step = Double(chunk.count) / Double(count)
         return (0..<count).map { i in
             let position = Double(i) * step
             let index = min(Int(position), chunk.count - 1)
@@ -227,20 +266,31 @@ final class SpeakerAudioArchive {
 
     func discard() {
         close()
+        Self.live.remove(url)
         try? FileManager.default.removeItem(at: url)
     }
 
-    /// Archives a crash or force-quit left behind. Only old ones: the temp
-    /// directory is shared with any other running copy of the app (a dev
-    /// build beside the installed one), whose call may still be writing.
+    /// Archives a crash or force-quit left behind: files whose writing
+    /// process is gone. The temp directory is shared with any other running
+    /// copy of the app (a dev build beside the installed one), whose call
+    /// may still be writing, so a live pid's file is left alone. Files with
+    /// no readable pid fall back to age.
     static func removeLeftovers(in directory: URL = FileManager.default.temporaryDirectory,
-                                olderThan age: TimeInterval = 12 * 3600, now: Date = Date()) {
+                                olderThan age: TimeInterval = 12 * 3600, now: Date = Date(),
+                                isRunning: (Int32) -> Bool = { kill($0, 0) == 0 || errno == EPERM }) {
         let files = (try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         for file in files where file.lastPathComponent.hasPrefix(prefix) {
+            let rest = file.lastPathComponent.dropFirst(prefix.count)
             let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?
                 .contentModificationDate ?? .distantPast
-            if now.timeIntervalSince(modified) > age {
+            let old = now.timeIntervalSince(modified) > age
+            if let pid = Int32(rest.prefix(while: \.isNumber)), rest.dropFirst(String(pid).count).hasPrefix("-") {
+                let mine = pid == ProcessInfo.processInfo.processIdentifier
+                if old || (!mine && !isRunning(pid)) {
+                    try? FileManager.default.removeItem(at: file)
+                }
+            } else if old {
                 try? FileManager.default.removeItem(at: file)
             }
         }

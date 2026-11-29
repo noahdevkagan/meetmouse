@@ -85,6 +85,8 @@ final class AudioCaptureManager {
     /// how long it takes.
     var finalPass: [(channel: DiarizationChannel, segments: [SpeakerSegment])] = []
     var finalPassDelay: Duration?
+    private(set) var finalPassCancelled = false
+    func cancelFinalSpeakerPass() { finalPassCancelled = true }
     func finalSpeakerPass() async -> [(channel: DiarizationChannel, segments: [SpeakerSegment])] {
         if let finalPassDelay { try? await Task.sleep(for: finalPassDelay) }
         return finalPass

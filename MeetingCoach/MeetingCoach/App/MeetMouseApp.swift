@@ -28,6 +28,11 @@ struct MeetMouseApp: App {
         // Call audio kept for the final speaker pass is deleted when the pass
         // ends; this clears what a crash or force-quit left behind.
         DispatchQueue.global(qos: .utility).async { SpeakerAudioArchive.removeLeftovers() }
+        // Quitting mid-meeting (or mid-check) must not leave call audio behind.
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+                                               object: nil, queue: nil) { _ in
+            SpeakerAudioArchive.discardAll()
+        }
         // First line of every run: which binary produced this log. Field
         // debugging 2026-08-10 had to fingerprint the version from log-line
         // *ordering* because nothing ever logged it.

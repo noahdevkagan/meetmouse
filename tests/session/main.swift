@@ -2472,6 +2472,17 @@ func runTests() async {
         let merged = FinalSpeakerPass.relabel(offline: [span("A", 0, 60)], live: phantom, labelPrefix: "Them")
         check(merged == [seg("Jonas", 0, 60)], "final pass: a phantom live voice is dropped")
 
+        // A new voice never takes a slot label the diarizer could read as
+        // one of its own slots, and a merge the user made is kept.
+        let above = FinalSpeakerPass.relabel(offline: [span("A", 0, 35), span("B", 35, 60)],
+                                             live: [seg("Jonas", 0, 60)], labelPrefix: "Them", firstFreeSlot: 3)
+        check(above?.map(\.speaker) == ["Jonas", "Them 3"],
+              "final pass: a new voice is numbered above the diarizer's slots", "\(String(describing: above))")
+        let kept = FinalSpeakerPass.relabel(offline: [span("A", 0, 35), span("B", 35, 60)],
+                                            live: [seg("Jonas", 0, 60)], labelPrefix: "Them", shared: ["Jonas"])
+        check(kept?.map(\.speaker) == ["Jonas", "Jonas"],
+              "final pass: two voices merged under one name stay merged", "\(String(describing: kept))")
+
         check(FinalSpeakerPass.relabel(offline: [], live: live, labelPrefix: "Them") == nil
               && FinalSpeakerPass.relabel(offline: [span("A", 0, 5)], live: live, labelPrefix: "Them") == nil,
               "final pass: an empty or thin result keeps the live labels")
@@ -2496,6 +2507,11 @@ func runTests() async {
             archive.append([Float](repeating: 0.1, count: 24_000), rate: 24_000)
             check(abs(archive.seconds - 3) < 0.001, "archive: seconds follow the audio at any rate",
                   "\(archive.seconds)")
+            // Many odd-sized chunks: rounding each one must not add up.
+            for _ in 0..<600 { archive.append([Float](repeating: 0.1, count: 4_096), rate: 24_000) }
+            let expected = 3 + 600 * 4_096 / 24_000.0
+            check(abs(archive.seconds - expected) < 0.001, "archive: no drift over many chunks",
+                  "\(archive.seconds) vs \(expected)")
             archive.close()
             let size = (try? FileManager.default.attributesOfItem(atPath: archive.url.path)[.size] as? Int) ?? 0
             check(size == archive.samples * 4, "archive: 16 kHz Float32 on disk", "\(size)")
@@ -2616,7 +2632,10 @@ func runTests() async {
         check(vm.reviewAIError?.contains("retry the AI notes automatically") == true
               && NotesBackfill.entries()[path] != nil,
               "a failed automatic generation is queued", "\(String(describing: vm.reviewAIError))")
+        check(NotesBackfill.due().isEmpty, "the first retry waits; it does not run right behind the failure")
         failing = false
+        // Stand in for the 45 s wait.
+        UserDefaults.standard.set([path: ["attempts": 0.0]], forKey: NotesBackfill.defaultsKey)
         vm.runNotesBackfill()
         try? await Task.sleep(for: .milliseconds(200))
         let saved = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""

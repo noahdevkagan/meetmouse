@@ -83,6 +83,7 @@ final class SpeakerDiarizer: @unchecked Sendable {
     private var finalPassDone = false
     private var finalPassWaiters: [@Sendable ([SpeakerSegment]?) -> Void] = []
     private var finalResult: [SpeakerSegment]?
+    private var finalPassTask: Task<Void, Never>?
     /// The live model variant. The test rig swaps it to compare.
     nonisolated(unsafe) static var liveVariant: LSEENDVariant = .callhome
     /// Settings for the offline pipeline. The test rig swaps this to compare
@@ -249,6 +250,12 @@ final class SpeakerDiarizer: @unchecked Sendable {
         }
     }
 
+    /// Stop a final pass that is still running (the next meeting started):
+    /// its result would be thrown away, and it competes with live capture.
+    func cancelFinalPass() {
+        queue.async { self.finalPassTask?.cancel() }
+    }
+
     private func finishFinalPass(_ segments: [SpeakerSegment]? = nil) {
         archive?.discard()
         archive = nil
@@ -277,7 +284,13 @@ final class SpeakerDiarizer: @unchecked Sendable {
         let labelsAtStop = labelBySlot
         let prefix = labelPrefix
         let started = Date()
-        Task.detached(priority: .userInitiated) {
+        // Names carried by more than one slot are merges the user made.
+        var slotsPerName: [String: Int] = [:]
+        for name in labelBySlot.values { slotsPerName[name, default: 0] += 1 }
+        let mergedNames = Set(slotsPerName.filter { $0.value > 1 }.keys)
+        let firstFreeSlot = (labelBySlot.keys.max() ?? -1) + 2
+        // Utility priority: the next meeting may already be running.
+        finalPassTask = Task.detached(priority: .utility) {
             var found: [FinalSpeakerPass.ClusterSpan]?
             var failure = ""
             do {
@@ -303,7 +316,8 @@ final class SpeakerDiarizer: @unchecked Sendable {
                     SpeakerSegment(speaker: renamed[$0.speaker] ?? $0.speaker, start: $0.start, end: $0.end)
                 }
                 guard let segments = FinalSpeakerPass.relabel(offline: spans, live: current,
-                                                              labelPrefix: prefix) else {
+                                                              labelPrefix: prefix, shared: mergedNames,
+                                                              firstFreeSlot: firstFreeSlot) else {
                     mclog("[Diarizer:\(prefix)] Final pass found too little speech, live labels kept")
                     return
                 }
@@ -319,8 +333,10 @@ final class SpeakerDiarizer: @unchecked Sendable {
     private static func offlineSpans(archive url: URL) async throws -> [FinalSpeakerPass.ClusterSpan] {
         let manager = OfflineDiarizerManager(config: finalPassConfig)
         try await manager.prepareModels()
+        try Task.checkCancellation()
         let source = try MappedSamples(url: url)
         let result = try await manager.process(audioSource: source, audioLoadingSeconds: 0)
+        try Task.checkCancellation()
         return result.segments.map {
             FinalSpeakerPass.ClusterSpan(cluster: $0.speakerId,
                                          start: TimeInterval($0.startTimeSeconds),

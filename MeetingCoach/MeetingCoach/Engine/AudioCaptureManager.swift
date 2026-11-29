@@ -386,6 +386,12 @@ final class AudioCaptureManager: NSObject, @unchecked Sendable {
         return result
     }
 
+    /// The next meeting is starting: give up on this one's final pass.
+    func cancelFinalSpeakerPass() {
+        diarizer?.cancelFinalPass()
+        sysDiarizer?.cancelFinalPass()
+    }
+
     func stop() {
         isRunning = false
 

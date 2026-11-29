@@ -394,6 +394,10 @@ final class LiveSessionViewModel {
     /// Frees a model if it is resident.
     static var unloadModel: (String) async -> Void = liveUnload
     @ObservationIgnored private var reviewGenerationID = UUID()
+    /// Identifies the meeting in memory from its start until the next one
+    /// starts (or it is deleted). Unlike `reviewGenerationID`, generating
+    /// notes does not change it.
+    @ObservationIgnored private var sessionToken = UUID()
 
     /// Runs the post-call review prompt against the resolved model.
     static var completeReview: (String, String, String) async throws -> String = liveCompleteReview
@@ -994,12 +998,20 @@ final class LiveSessionViewModel {
             return
         }
         // Identifies this ended meeting until the next one starts.
-        let generation = reviewGenerationID
+        let generation = sessionToken
         let endedPath = savedPath
+        // A recap is in the file before anything waits, so a meeting whose
+        // session moves on (or whose AI is not set up) is never left with
+        // no notes at all. AI notes replace it.
+        if let endedPath, let content = try? String(contentsOfFile: endedPath, encoding: .utf8) {
+            let recap = instantReview(durationMinutes: max(1, Int(elapsedTime) / 60))
+            try? MeetingNotesFile.replacingReview(in: content, with: recap)
+                .write(toFile: endedPath, atomically: true, encoding: .utf8)
+        }
         let pass = Task { [weak self] in
             let finals = await manager.finalSpeakerPass()
             guard let self else { return }
-            guard self.reviewGenerationID == generation else {
+            guard self.sessionToken == generation else {
                 if !finals.isEmpty {
                     mclog("[VM] Final speaker pass finished after the next meeting started; saved transcript keeps its live labels")
                 }
@@ -1018,7 +1030,7 @@ final class LiveSessionViewModel {
         Task { [weak self] in
             await Self.wait(for: pass, upTo: FinalSpeakerPass.notesWaitSeconds)
             guard let self else { return }
-            guard self.reviewGenerationID == generation else {
+            guard self.sessionToken == generation else {
                 // The next meeting started first. This one's notes are
                 // written from its saved file instead of being dropped.
                 if let endedPath { NotesBackfill.enqueue(endedPath) }
@@ -1187,6 +1199,10 @@ final class LiveSessionViewModel {
     /// and delete — a new per-session field must reset here, in one place.
     private func resetSessionState() {
         visualSpeakerCapture.stop(reset: true)
+        // The previous meeting's final speaker pass would be thrown away
+        // now, and it competes with this meeting's capture.
+        endedCaptureManager?.cancelFinalSpeakerPass()
+        sessionToken = UUID()
         reviewGenerationID = UUID()
         isGeneratingSummary = false
         utterances = []
@@ -1359,8 +1375,14 @@ final class LiveSessionViewModel {
             signalEngine = engine
         }
         // After Stop nothing evaluates: no nudge may fire into a meeting
-        // that has ended. The caller rebuilds turns.
-        guard isLive else { return }
+        // that has ended. The pane still has to show the new labels.
+        guard isLive else {
+            var builder = TurnBuilder()
+            builder.rebuild(utterances)
+            turns = builder.turns
+            talkStats.update(turns: turns, elapsed: elapsedTime)
+            return
+        }
         runSignalEvaluation()
     }
 
@@ -2143,7 +2165,7 @@ final class LiveSessionViewModel {
                     // Anything but a setup problem may pass by itself (a busy
                     // CLI, a usage limit, the network): retry without asking.
                     if !ClaudeAccount.isSetupProblem(error.localizedDescription), let notesPath {
-                        NotesBackfill.enqueue(notesPath)
+                        NotesBackfill.enqueue(notesPath, justFailed: true)
                         scheduleNotesRetries()
                         reviewAIError = "\(error.localizedDescription) A basic recap is shown for now; MeetMouse will retry the AI notes automatically."
                     } else {
@@ -2163,6 +2185,8 @@ final class LiveSessionViewModel {
             if let summary, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 finishReview(MeetingReview.parse(llmText: summary,
                                                  talkShare: talkStats.sessionShare))
+                // These are the AI notes: nothing is left to retry.
+                if let notesPath { NotesBackfill.resolve(notesPath) }
             } else {
                 if reviewAIError == nil {
                     reviewAIError = "AI returned no notes. A basic recap is shown; retry from the saved meeting."
@@ -2174,6 +2198,9 @@ final class LiveSessionViewModel {
             let ended = sessionModelState
             sessionModelState = nil
             await releaseSessionModel(ended)
+            // A meeting just ended and its model is free: earlier meetings
+            // still waiting for AI notes get theirs now.
+            runNotesBackfill()
         }
     }
 
