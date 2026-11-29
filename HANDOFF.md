@@ -27,7 +27,9 @@ Plan:
    is retried later (`Engine/NotesBackfill.swift`).
 4. Team sharing default: Noah's call from 2026-11-26 stands until he says otherwise; answer in
    the reply (toggle in Settings -> Team, "Remove from team page" on a meeting).
-Status: built and pushed; not released (notes are under `## Unreleased`). The macOS test gate on
+Status: released as 0.39.0 at Noah's request on 2026-11-29 (PR merged to main; auto-release
+dispatches; the release run waits for approval in the `release` environment). Also in it: the
+team Private switch and 10-minute share hold, and the code-review fixes (decisions.md 2026-11-29). The macOS test gate on
 this branch is green: app builds, tests/session passes including the new cases.
 - (1): measured on real meetings (AMI, `tests/diarization`): wrong-person speech 31-47% live,
   9-13% after the final pass. The pass is on by default and the live model is now LS-EEND
