@@ -159,8 +159,42 @@ struct TeamMembership: Codable, Equatable, Sendable {
     /// Meetings the member took off the team page (or chose not to share):
     /// automatic sharing leaves these alone.
     var excluded: [String]? = nil
+    /// Meetings whose notes are written and waiting out the hold before
+    /// they go to the team page: session file → when they share.
+    var pending: [String: Date]? = nil
 
     var sharesAutomatically: Bool { autoShare ?? true }
+
+    /// How long finished notes wait before going to the team page, so the
+    /// member can read them and keep the meeting private first.
+    static let shareHold: TimeInterval = 10 * 60
+
+    func isPrivate(sessionFile: String) -> Bool {
+        (excluded ?? []).contains(sessionFile) && shared[sessionFile] == nil
+    }
+
+    /// Start the hold for a meeting whose notes just became ready. Nothing
+    /// changes when it would not share on its own, or is already waiting.
+    mutating func hold(sessionFile: String, sessionDate: Date?, now: Date = Date()) -> Bool {
+        guard shouldAutoShare(sessionFile: sessionFile, sessionDate: sessionDate),
+              pending?[sessionFile] == nil else { return false }
+        pending = (pending ?? [:]).merging([sessionFile: now.addingTimeInterval(Self.shareHold)]) { $1 }
+        return true
+    }
+
+    /// Never share this meeting on its own: ends a hold, and is what the
+    /// Private switch on a live meeting records when the meeting is saved.
+    mutating func keepPrivate(sessionFile: String) {
+        pending?[sessionFile] = nil
+        if !(excluded ?? []).contains(sessionFile) {
+            excluded = (excluded ?? []) + [sessionFile]
+        }
+    }
+
+    /// Held meetings whose time is up.
+    func dueToShare(now: Date = Date()) -> [String] {
+        (pending ?? [:]).filter { $0.value <= now }.keys.sorted()
+    }
 
     /// Whether this meeting's notes should go to the team page on their own.
     func shouldAutoShare(sessionFile: String, sessionDate: Date?) -> Bool {

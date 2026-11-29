@@ -2543,3 +2543,146 @@ transcript or coaching, and one toggle in Settings -> Team turns it off. A faile
 upload is silent; the Share with team button remains. Adding people: Settings has an
 "Invite people…" share button (system share sheet) beside Copy invite link.
 
+## 2026-11-28: The saved record gets a whole-call speaker pass; live labels are a draft
+
+The same customer wrote back after 0.37: with two remote people named, each still gets some of the
+other's lines. The naming fixes of 2026-11-24 were about which voice a name lands on; this is the
+voices themselves. Live labels come from LS-EEND, a streaming model that commits within a fraction
+of a second, works at 8 kHz, and by FluidAudio's own numbers is about twice as wrong as its offline
+pipeline (AMI: 20.7% DER vs 10.6%, speaker error 5.9% vs 3.3%). No tuning of the streaming model
+closes that. So the saved transcript no longer depends on it: `SpeakerDiarizer` keeps the audio it
+was fed (16 kHz mono) and at Stop runs `OfflineDiarizerManager` (pyannote community-1 segmentation,
+WeSpeaker embeddings, VBx clustering) over the whole call. `FinalSpeakerPass.relabel` maps each
+cluster to the live label it shares the most speech with, one cluster per label, so names given
+during the call carry over; a voice the live model never separated gets the next free slot label
+and a live voice no cluster claims is dropped. The view model applies the result through the same
+`applyDiarization` path (without the stale-rename remap, because a new voice may reuse a slot label
+the user renamed earlier), rewrites the saved transcript, and only then writes the notes. Notes
+wait at most 120 s for it; the pass still finishes and fixes the file after that.
+
+Choices: the audio goes to a temp file, not memory (an hour is 230 MB beside Parakeet), mode 0600,
+deleted when the pass ends, leftovers older than 12 h removed at launch (the temp dir is shared
+with a dev build's live call). This is the first time call audio touches disk outside voice
+profiles; it never leaves the Mac. Every failure (no network for the first model download, model
+error, a result with under 40% of the live speech) keeps the live labels. Calls under 45 s or over
+4 h skip it. FluidAudio's clustering preset is used as is; its docs say 0.7 counts speakers better
+on far-field meeting-room audio, the rig prints both, and nothing here has measured real calls.
+Not done: the voice clips saved as profiles still come from the live segments, so a profile can
+contain a slice of someone else; re-harvesting them from the final segments is the next step for
+"recognized by name next time". Live labels during the call are unchanged.
+
+The customer quoted "Speaker 2/3" labels. Those only exist in mic-only sessions (no Screen
+Recording permission, or an Apple call): one mixed stream that includes his own voice and room
+echo, and no speaker snapshots at all. The final pass runs on that stream too, but the real fix
+there is granting Screen Recording. Ask before assuming.
+
+Checked: mapping and archive logic under Swift 6 on Linux; tests/session cases with a stubbed
+pass. `tests/diarization` runs the real models on a scripted three-voice `say` call and scores
+live vs final (CI: informational step, numbers in the job summary). Synthetic voices are easier
+than a real call, so that is a floor. Not checked: any real call, an M1, a long meeting's timing.
+
+## 2026-11-28: Automatic speaker snapshots apply names (reverses "confirmation before naming")
+
+The customer turned on "Automatically take speaker-name screenshots" and expected names to be
+picked up. They were only ever suggested (2026-10-06: "screenshots provide evidence, not proof"),
+and only from six snapshots in the first 90 seconds, when most people on a group call have not
+spoken yet. With the automatic preference on: a match that passes the existing evidence rules (the
+same name on the highlighted tile in two snapshots at least 10 s apart while only that voice is
+talking, no competing name or voice) is applied through `renameSpeaker` without a card (the
+one-on-one roster rule stays a suggestion: it says who is present, not who is talking, and the
+live model undercounting voices is this customer's case); after the first six, a snapshot is taken every 30 s while any
+remote voice is still unnamed, up to 40 per meeting; and after the final speaker pass the
+highlighted-tile sightings are matched again against the final voices. Manual (per-meeting Allow)
+mode keeps six snapshots and one-tap suggestions. Cost accepted: a wrong match now also saves a
+voice profile under that name; the evidence threshold is unchanged and a rename fixes both.
+Images are still never stored or sent anywhere. Still requires names visible on tiles and a
+speaker outline (Zoom, Meet); Teams and Slack have no adapter.
+
+## 2026-11-28: AI notes belong to the saved file, not the live session
+
+Customer: with a Claude account, AI notes appear automatically for some meetings only; Regenerate
+always works. Two causes in the code. (1) `generateReview` dropped its result when
+`reviewGenerationID` changed, which happens when the next meeting starts: back-to-back calls left
+the earlier one with no notes at all. (2) One failed AI call (the CLI's 15 s auth check on a busy
+Mac, a usage limit after an hour of live coaching, a network blip) left the basic recap for good.
+Now a generation carries its file path: if the session moved on, finished notes are saved to that
+file and unfinished ones are queued. `NotesBackfill` writes queued notes from the saved file the
+way Regenerate does: 45 s and 5 min after a failure, when a later meeting ends, and 20 s after
+launch; six attempts per meeting, at least 15 min apart after the first two. Never over
+hand-edited notes, never a local model beside a live meeting, setup problems (CLI missing, not
+signed in) are not queued because retrying cannot fix them. Not confirmed with the customer's
+log which of the two causes he hit.
+
+## 2026-11-28 (later): the final speaker pass ships off by default
+
+`tests/diarization` ran on the macOS CI runner with the real models (three distinct `say` voices,
+129 s, 38 turns): live LS-EEND found 2 voices and put 37% of speech on the wrong person; the
+final pass found 2 voices and 32%. Clustering threshold 0.45 to 1.0, a speaker-count minimum and
+"exactly 3" all gave the same 2 voices and 32%; step 0.1 with no minimum segment found 3 voices
+but 33%. Time: 18 to 30 s for 129 s of audio on the runner (embedding about 140 ms per window),
+which is minutes for an hour-long call there; unknown on a real M1 with the Neural Engine. So the
+pass works end to end and is not worse, but it does not separate the third voice, and synthetic
+voices may be a poor stand-in for people either way. It therefore ships behind
+`FinalSpeakerPass.enabledKey` ("Re-check who said what after the call (experimental)" in
+Settings -> General), default off, and no audio is archived while it is off. The multi-speaker
+attribution complaint is NOT fixed by this release. Next: record or obtain a real multi-person
+call with known speakers (bench/asr-corpus style, kept out of the public repo), score live vs
+final on it on real hardware, and only then decide between turning the pass on, a different
+embedding model, or per-speaker enrollment from the final clusters.
+
+## 2026-11-28 (evening): real meetings in the rig; final pass on by default; live model is callhome
+
+The scripted `say` call could not tell settings apart, so `tests/diarization` now also scores the
+first 8 minutes of three AMI test meetings (four people, headset mix, hand-made RTTM; downloaded
+at run time, CC BY 4.0, never committed). Share of speech on the wrong person, macOS CI runner:
+
+| call | live dihard3 | live ami | live callhome | final pass |
+|---|---|---|---|---|
+| scripted, 3 voices | 37.2% | 64.7% | 33.3% | 32.3% |
+| ES2004a | 46.9% | 27.6% | 30.8% | 12.3% |
+| IS1009a | 42.6% | 35.1% | 35.3% | 12.6% |
+| TS3003a | 31.4% | 4.6% | 7.7% | 9.4% |
+
+So on real speech the final pass cuts wrong attribution from 31-47% to 9-13%, and it is now on by
+default (`FinalSpeakerPass.isEnabled`; the Settings toggle turns it off). This reverses the
+"(later)" entry above, which rested on synthetic voices only. Time was about 60 s per 8 minutes
+on the runner; notes now wait up to 300 s for it, and on a longer call than that covers, notes
+are written from live labels and the transcript is corrected afterwards. Real-Mac timing is still
+unmeasured.
+
+Live model: `.callhome` instead of `.dihard3`. It was better on all four calls. `.ami` was best on
+the AMI meetings but it was trained on that corpus, and it collapsed the scripted call to one
+voice, so it is not the pick. callhome tracks 7 speakers, dihard3 10. Caveat: three meetings and
+one scripted call is a small sample, and none is a compressed Zoom/Meet stream.
+
+## 2026-11-28: Team notes: a Private switch and a 10-minute hold (default stays shared)
+
+A customer objected that every member's notes go to the team page. Noah keeps default-on sharing
+(2026-11-26) and approved two additions. (1) A Private switch on the live meeting
+(`TeamPrivateToggle`, a per-meeting UserDefaults flag the session clears at start; at save the
+session posts `MeetMouse.meetingSavedPrivate` and TeamSpace adds the file to `excluded`).
+(2) Finished notes no longer upload at once: `TeamMembership.hold` records `pending[file]` =
+now + 10 min, the meeting page shows the countdown with Keep private / Share now, and the upload
+runs when the hold ends (holds survive a restart; one whose time passed while the app was closed
+shares at the next launch). Before this the only way to keep one meeting off the page was to
+remove it after it had already been shared. Not done: private-by-default for one-on-ones, which
+needs speaker counts we do not trust yet.
+
+## 2026-11-29: Code review fixes on the final pass, notes retry and archive
+
+A review of the branch found, and this commit fixes: a voice the final pass newly separated was
+labeled "Them N" with N inside the diarizer's own slot range, so renaming it saved another
+person's voice clip under the new name (new voices are now numbered above the diarizer's slots);
+a pass longer than the notes wait was discarded because `generateReview` replaces
+`reviewGenerationID` (the ended meeting is now identified by `sessionToken`); a merge the user
+made was undone by the one-cluster-per-name rule (names on more than one slot may keep several
+clusters); the transcript pane kept old labels after a stop-time publish (turns rebuild when not
+live); a meeting whose session moved on could end with no recap (the basic recap is written to
+the file at Stop, before anything waits); queued notes were not retried when a later meeting
+ended and a backfill left its local model loaded (both fixed; an entry with no AI set up is
+dropped); the previous meeting's pass kept running at high priority into the next meeting (now
+utility priority and cancelled at the next start); archives could outlive a quit (discarded on
+termination, and leftovers are judged by the writing pid, not only age); and non-16 kHz chunks
+were rounded one by one, running the archive clock fast (fraction carried). Still open: a pass
+cancelled by the next meeting leaves that meeting's saved transcript on live labels.
+

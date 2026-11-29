@@ -7,6 +7,14 @@ to commit subjects since the previous tag.
 
 Keep bullets short and user-facing — what changed for *them*, not how.
 
+## 0.39.0 — 2026-11-29
+
+- Who said what, checked again after the call: when a meeting ends, MeetMouse goes over the whole recording once more to tell the voices apart, then fixes the saved transcript and writes the notes from that. On our test meetings with four people, lines given to the wrong person dropped from about 4 in 10 to about 1 in 10. Names you gave during the call are kept, the audio is deleted as soon as the check is done, and notes can take a little longer to appear. Turn it off in Settings → General → Speaker names.
+- Speakers are also told apart better during the call.
+- "Automatically take speaker-name screenshots" now names people by itself: when a name is seen twice on the highlighted speaker while that voice is talking, it is applied without asking (a one-on-one guess from the participant list is still only suggested). Snapshots continue every 30 seconds while someone is still unnamed, instead of stopping after the first minute and a half. Click a name in the transcript to change it.
+- AI notes no longer go missing: starting your next meeting while the previous one's notes are still being written keeps them, and if the AI fails once (busy, usage limit, no connection) MeetMouse retries on its own instead of leaving the basic recap.
+- Teams: keep a meeting private. A Private switch on a meeting in progress keeps its notes off the team page, and finished notes now wait 10 minutes before they are shared, with "Keep private" and "Share now" on the meeting. A private meeting can still be shared later.
+
 ## 0.38.0 — 2026-11-26
 
 - Teams: one private page for your team's meeting notes. One person buys a team license ($40 once, unlimited seats, at meetmouse.com/team), creates the team in Settings → Team, and clicks "Invite people…". Joining unlocks MeetMouse on each teammate's Mac.

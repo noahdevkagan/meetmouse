@@ -22,9 +22,76 @@ final class TeamSpace {
         ) { [weak self] note in
             guard let path = note.userInfo?["path"] as? String else { return }
             Task { @MainActor [weak self] in
-                await self?.autoShare(sessionURL: URL(fileURLWithPath: path))
+                self?.holdThenShare(sessionURL: URL(fileURLWithPath: path))
             }
         }
+        // A meeting saved with the live Private switch on.
+        NotificationCenter.default.addObserver(
+            forName: Self.savedPrivate, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let path = note.userInfo?["path"] as? String else { return }
+            Task { @MainActor [weak self] in
+                self?.keepPrivate(sessionURL: URL(fileURLWithPath: path))
+            }
+        }
+        // Holds that were running when the app last quit.
+        Task { @MainActor [weak self] in self?.resumeHolds() }
+    }
+
+    /// Posted by the live session when a meeting is saved with the Private
+    /// switch on (raw string there, like `notesReady`).
+    static let savedPrivate = Notification.Name("MeetMouse.meetingSavedPrivate")
+    /// The live Private switch. The session clears it at the next start.
+    static let privateMeetingKey = "teamPrivateMeeting"
+
+    /// Finished notes wait `TeamMembership.shareHold` before they go to the
+    /// team page; the meeting page shows the countdown with Keep private.
+    func holdThenShare(sessionURL: URL) {
+        guard var current = membership,
+              current.hold(sessionFile: sessionURL.lastPathComponent,
+                           sessionDate: TranscriptSearch.sessionDate(for: sessionURL)) else { return }
+        try? store.save(current)
+        membership = current
+        scheduleShare(sessionURL: sessionURL, after: TeamMembership.shareHold)
+    }
+
+    private func scheduleShare(sessionURL: URL, after delay: TimeInterval) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, delay)))
+            await self?.shareIfStillHeld(sessionURL: sessionURL)
+        }
+    }
+
+    private func shareIfStillHeld(sessionURL: URL) async {
+        let file = sessionURL.lastPathComponent
+        guard var current = membership, let due = current.pending?[file], due <= Date() else { return }
+        current.pending?[file] = nil
+        try? store.save(current)
+        membership = current
+        await autoShare(sessionURL: sessionURL)
+    }
+
+    private func resumeHolds() {
+        for (file, due) in membership?.pending ?? [:] {
+            scheduleShare(sessionURL: AppSupport.sessionsDir.appendingPathComponent(file),
+                          after: due.timeIntervalSinceNow)
+        }
+    }
+
+    /// When a held meeting shares, for the countdown on its page.
+    func shareDate(_ sessionURL: URL) -> Date? {
+        membership?.pending?[sessionURL.lastPathComponent]
+    }
+
+    func isPrivate(_ sessionURL: URL) -> Bool {
+        membership?.isPrivate(sessionFile: sessionURL.lastPathComponent) ?? false
+    }
+
+    func keepPrivate(sessionURL: URL) {
+        guard var current = membership else { return }
+        current.keepPrivate(sessionFile: sessionURL.lastPathComponent)
+        try? store.save(current)
+        membership = current
     }
 
     /// Same name the live session and the meeting page post (kept as a raw
@@ -133,6 +200,7 @@ final class TeamSpace {
         guard membership?.teamID == current.teamID else { return }
         current = membership ?? current
         current.shared[file] = noteID
+        current.pending?[file] = nil
         current.excluded?.removeAll { $0 == file }
         try store.save(current)
         membership = current
@@ -351,6 +419,29 @@ struct TeamSettingsSection: View {
     }
 }
 
+// MARK: - Live meeting
+
+/// "Private" on a meeting in progress: its notes stay off the team page
+/// unless shared by hand later. Hidden unless this Mac shares automatically.
+struct TeamPrivateToggle: View {
+    @State private var team = TeamSpace.shared
+    @AppStorage(TeamSpace.privateMeetingKey) private var isPrivate = false
+
+    var body: some View {
+        if let membership = team.membership, membership.sharesAutomatically {
+            Toggle(isOn: $isPrivate) {
+                Label(isPrivate ? "Private: not shared with \(membership.teamName)"
+                                : "Notes will be shared with \(membership.teamName)",
+                      systemImage: isPrivate ? "lock.fill" : "person.2")
+                    .font(.caption)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .help("Turn on to keep this meeting's notes off the team page. You can still share it later from the meeting.")
+        }
+    }
+}
+
 // MARK: - Meeting page
 
 /// "Share with team" beside Share notes. Hidden when this Mac isn't on a
@@ -381,6 +472,30 @@ struct TeamShareControl: View {
                     .menuStyle(.button)
                     .menuIndicator(.hidden)
                     .fixedSize()
+                } else if let due = team.shareDate(sessionURL) {
+                    // Notes are written and waiting out the hold.
+                    TimelineView(.periodic(from: .now, by: 15)) { context in
+                        Menu {
+                            Button("Keep private") { team.keepPrivate(sessionURL: sessionURL) }
+                            Button("Share now") { share() }
+                        } label: {
+                            label(icon: "clock", tint: Dorado.grey500,
+                                  text: Self.countdown(to: due, now: context.date))
+                        }
+                        .menuStyle(.button)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                    }
+                    Button("Keep private") { team.keepPrivate(sessionURL: sessionURL) }
+                } else if team.isPrivate(sessionURL) {
+                    Menu {
+                        Button("Share with team") { share() }
+                    } label: {
+                        label(icon: "lock", tint: Dorado.grey500, text: "Private")
+                    }
+                    .menuStyle(.button)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
                 } else {
                     Button { share() } label: {
                         label(icon: "person.2", tint: Dorado.grey500, text: "Share with team")
@@ -399,6 +514,11 @@ struct TeamShareControl: View {
                 Text(errorMessage ?? "")
             }
         }
+    }
+
+    static func countdown(to due: Date, now: Date) -> String {
+        let minutes = Int((due.timeIntervalSince(now) / 60).rounded(.up))
+        return minutes <= 1 ? "Shares with team in under a minute" : "Shares with team in \(minutes) min"
     }
 
     private func label(icon: String, tint: Color, text: String) -> some View {

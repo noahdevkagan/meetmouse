@@ -2661,6 +2661,8 @@ struct LiveSection: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
 
+                TeamPrivateToggle()
+
                 HStack {
                     Button {
                         liveSession.stopLive()
