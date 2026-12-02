@@ -25,6 +25,18 @@ wrong. MeetMouse only won on telling the two guests apart. Causes found in the c
    not cut mid-word at the 30 s cap.
 Not planned: custom-word biasing (TokenTax). Parakeet has no biasing; "Fix a misheard term" stays
 the answer.
+Status: all four built and pushed (one commit); the macOS test gate on the branch is green (app
+builds; tests/session, tests/echo and tests/bleed pass there). Why and the safety rules:
+decisions.md 2026-12-02. Changelog notes are under `## Unreleased`; no PR, no release.
+- Checked: `tests/echo` (Stop-time pass) and `tests/bleed` (simulated calls: 96 to 100% of bleed
+  energy silenced, the user alone untouched, nothing silenced on headphones).
+- Not checked: no Mac, so no real call. The suppressor has never heard real speakers and a real
+  mic; the pause-aligned windows have never been scored (`tests/asr` needs real hardware, CI
+  skips it); nobody has looked at a saved transcript after the Stop-time pass.
+Next: on a Mac run `./scripts/push-gate.sh` (first WER check of the window change), then
+`tests/calls-manual.md` scenario 9 on a call through the speakers and read the `[Bleed]` log
+lines. If the suppressor misbehaves: `defaults write com.coach.MeetingCoach bleedSuppressor -bool NO`.
+Then repeat the Granola comparison on the same kind of call.
 
 ## Current state (2026-11-28): speaker attribution, automatic names, automatic AI notes (branch claude/lucid-cannon-f4nonp)
 
