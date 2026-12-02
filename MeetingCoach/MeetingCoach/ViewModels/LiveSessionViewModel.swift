@@ -28,6 +28,7 @@ final class LiveSessionViewModel {
     /// Capture couldn't get system audio this session (Screen Recording
     /// declined) — the transcript can't tell You from the meeting.
     var micOnly = false
+    @ObservationIgnored private var transcriptCleanedAtStop = false
 
     /// Mic-only because an Apple call (FaceTime/iPhone relay) was active —
     /// deliberate, not a permissions problem. The banner must explain the
@@ -924,6 +925,19 @@ final class LiveSessionViewModel {
                                       text: text, endT: elapsedTime))
         }
         livePartials = [:]
+        // With both channels complete: drop "You" text that repeats what the
+        // far side was saying at that moment (speaker bleed the live filter
+        // could not judge yet) and rejoin sentences an interjection split.
+        // Before the turns, the save and the notes, so all three agree.
+        if !isDemo, !utterances.isEmpty {
+            let cleaned = TranscriptReconciler.finalize(
+                utterances, dualChannel: !micOnly, pinned: userLabeledRows)
+            if cleaned.echoWordsRemoved > 0 || cleaned.sentencesRejoined > 0 {
+                utterances = cleaned.utterances
+                transcriptCleanedAtStop = cleaned.echoWordsRemoved > 0
+                mclog("[VM] Stop-time transcript pass: removed \(cleaned.echoWordsRemoved) echoed word(s), rejoined \(cleaned.sentencesRejoined) sentence(s)")
+            }
+        }
         // The transcript pane renders TURNS, and turns only rebuild during
         // live evaluation — so words committed since the last tick (plus
         // the partials just flushed) vanished from view the instant the
@@ -932,6 +946,11 @@ final class LiveSessionViewModel {
             var builder = TurnBuilder()
             builder.rebuild(utterances)
             turns = builder.turns
+            // Echo removed above was credited to "You" as talk time.
+            if transcriptCleanedAtStop {
+                transcriptCleanedAtStop = false
+                talkStats.update(turns: turns, elapsed: elapsedTime)
+            }
         }
         status = "Stopped"
 
@@ -1355,7 +1374,10 @@ final class LiveSessionViewModel {
                 rebuilt.append(u)
             }
         }
-        if changed { utterances = rebuilt }
+        // A split puts a line's later parts at their own start times, which
+        // can be after lines that follow it. Everything else (insertion by
+        // time, the saved file, turns) relies on start-time order.
+        if changed { utterances = TranscriptReconciler.sortedByTime(rebuilt) }
         for binding in bindings {
             unboundNames[binding.name] = nil
             mclog("[VM] \(binding.voice) owns a row named \(binding.name)")
@@ -1930,8 +1952,14 @@ final class LiveSessionViewModel {
         for (i, span) in strong.enumerated() {
             let isLast = i == strong.count - 1
             let share = (span.end - span.start) / total
+            // The time share says roughly where the voice changes; the cut
+            // itself goes to the nearest sentence end, so a line is not
+            // handed to the next speaker halfway through.
             let take = isLast ? words.count - idx
-                : min(words.count - idx, max(1, Int((Double(words.count) * share).rounded())))
+                : TranscriptReconciler.snappedCut(
+                    words: words,
+                    target: idx + max(1, Int((Double(words.count) * share).rounded())),
+                    lower: idx + 1) - idx
             guard take > 0 else { continue }
             let text = words[idx..<(idx + take)].joined(separator: " ")
             parts.append(Utterance(t: span.start, speaker: span.speaker,

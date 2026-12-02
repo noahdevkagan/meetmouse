@@ -7,6 +7,13 @@ to commit subjects since the previous tag.
 
 Keep bullets short and user-facing — what changed for *them*, not how.
 
+## Unreleased
+
+- Calls on your Mac's speakers: MeetMouse now keeps the other side's voice out of your microphone before it transcribes, instead of trying to spot the copied words afterwards. Fewer of their sentences show up under "You", and your own words are no longer transcribed out of two voices at once. If both of you talk at the same moment with the speakers turned up, some of your words in that moment can be missed. Headphones are unaffected.
+- When a meeting ends, the transcript is checked once more for lines under "You" that repeat what the other side was saying at that moment, and those are removed before it is saved and before the notes are written.
+- Transcript lines stay in time order, a line is no longer handed to the next speaker halfway through a sentence, and a sentence that a short "yeah" had split in two reads as one line again.
+- Long stretches of speech are transcribed in pieces that end at a pause, which should mean fewer scrambled words in long answers.
+
 ## 0.39.0 — 2026-11-29
 
 - Who said what, checked again after the call: when a meeting ends, MeetMouse goes over the whole recording once more to tell the voices apart, then fixes the saved transcript and writes the notes from that. On our test meetings with four people, lines given to the wrong person dropped from about 4 in 10 to about 1 in 10. Names you gave during the call are kept, the audio is deleted as soon as the check is done, and notes can take a little longer to appear. Turn it off in Settings → General → Speaker names.

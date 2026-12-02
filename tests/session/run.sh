@@ -38,6 +38,7 @@ swiftc -O -o "$OUT/sessioncheck" \
   "$SRC/Engine/ShortEchoGate.swift" \
   "$SRC/Engine/DiarizerIntake.swift" \
   "$SRC/Engine/EchoFilter.swift" \
+  "$SRC/Engine/TranscriptReconciler.swift" \
   "$SRC/Engine/OutputRoute.swift" \
   "$SRC/Engine/DemoScript.swift" \
   "$SRC/Engine/PromptBuilder.swift" \

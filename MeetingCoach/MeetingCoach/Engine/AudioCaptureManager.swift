@@ -199,6 +199,14 @@ final class AudioCaptureManager: NSObject, @unchecked Sendable {
     /// consulted while the output route is the built-in speakers and system
     /// audio is captured. See ShortEchoGate.
     private let shortEchoGate = ShortEchoGate()
+    /// Silences speaker bleed in the mic audio itself, before recognition,
+    /// with the system audio as reference (see BleedSuppressor). Parakeet
+    /// sessions only. It does nothing until it has measured that the mic
+    /// hears the system audio, so it is attached on every output route.
+    /// Off: `defaults write com.coach.MeetingCoach bleedSuppressor -bool NO`.
+    private var bleedSuppressor: BleedSuppressor?
+    private var bleedLogTimer: DispatchSourceTimer?
+    private var bleedLogged = BleedSuppressor.Stats()
     private var outputOnBuiltInSpeakers = false // micStateLock-guarded
 
     init(language: ResolvedMeetingLanguage) {
@@ -297,6 +305,10 @@ final class AudioCaptureManager: NSObject, @unchecked Sendable {
             // System audio next — whether it works decides mic configuration
             // (mic speaker label "You" vs "Meeting"; voice processing stays
             // off either way, see startMicEngine).
+            // Before the pipelines exist: both attach to it as they are made.
+            if usingParakeet, UserDefaults.standard.object(forKey: "bleedSuppressor") as? Bool != false {
+                bleedSuppressor = BleedSuppressor()
+            }
             do {
                 try await startSystemAudio()
                 hasSystemAudio = true
@@ -341,6 +353,7 @@ final class AudioCaptureManager: NSObject, @unchecked Sendable {
         if hasSystemAudio {
             emitStatus(listeningStatus)
             mclog("[Capture] Dual pipelines active (mic=You, system=Them)")
+            startBleedLog()
             // Diarize the far side: "Them" lumps every remote participant
             // together — split it into Them 1/2/… (or enrolled names).
             sysDiarizer = makeDiarizer(labelPrefix: "Them", channel: .system, profiles: profiles)
@@ -394,6 +407,9 @@ final class AudioCaptureManager: NSObject, @unchecked Sendable {
 
     func stop() {
         isRunning = false
+        bleedLogTimer?.cancel()
+        bleedLogTimer = nil
+        logBleed(final: true)
 
         // Kill the recovery machinery first so a restart can't race teardown.
         NotificationCenter.default.removeObserver(
@@ -568,10 +584,22 @@ final class AudioCaptureManager: NSObject, @unchecked Sendable {
             guard let version = transcriptionEngine.parakeetVersion else {
                 throw CaptureError.transcriptionEngineUnavailable(language.transcriptionName)
             }
-            pipe = ParakeetPipeline(speaker: speaker, sessionStart: startTime,
-                                    voiceFloor: voiceFloor, commitSilence: commitSilence,
-                                    modelVersion: version,
-                                    languageHint: language.parakeetLanguageHint)
+            let parakeet = ParakeetPipeline(speaker: speaker, sessionStart: startTime,
+                                            voiceFloor: voiceFloor, commitSilence: commitSilence,
+                                            modelVersion: version,
+                                            languageHint: language.parakeetLanguageHint)
+            if let suppressor = bleedSuppressor {
+                // One clock for both streams: seconds since the session began.
+                let start = startTime
+                if speaker == "Them" {
+                    parakeet.sampleTap = { suppressor.appendFar($0, at: Date().timeIntervalSince(start)) }
+                } else if speaker == "You" {
+                    parakeet.sampleFilter = { suppressor.processMic($0, at: Date().timeIntervalSince(start)) }
+                    parakeet.sampleDrain = { suppressor.flush() }
+                    parakeet.inputDelay = BleedSuppressor.latency
+                }
+            }
+            pipe = parakeet
         } else {
             let locale = language.sfSpeechLocaleIdentifier
             guard let recognizer = SFSpeechRecognizer(locale: .init(identifier: locale)),
@@ -710,6 +738,37 @@ final class AudioCaptureManager: NSObject, @unchecked Sendable {
     @MainActor
     private func releaseHeldShortLines() {
         for u in shortEchoGate.release(now: sessionNow) { onUtterance?(u) }
+    }
+
+    /// One log line when the mic starts or stops hearing the system audio,
+    /// and a total at the end: enough to tell from a field log whether the
+    /// suppressor engaged on a call and how much it silenced.
+    private func startBleedLog() {
+        guard bleedSuppressor != nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: sysRestartQueue)
+        timer.schedule(deadline: .now() + 10, repeating: 10)
+        timer.setEventHandler { [weak self] in self?.logBleed(final: false) }
+        timer.resume()
+        bleedLogTimer = timer
+    }
+
+    private func logBleed(final: Bool) {
+        guard let stats = bleedSuppressor?.snapshot else { return }
+        let last = micStateLock.withLock { () -> BleedSuppressor.Stats in
+            let previous = bleedLogged
+            bleedLogged = stats
+            return previous
+        }
+        if stats.coupled != last.coupled {
+            mclog(stats.coupled
+                  ? String(format: "[Bleed] Mic hears the system audio (delay %.0f ms, correlation %.2f): silencing bleed before recognition",
+                           stats.delay * 1_000, stats.correlation)
+                  : "[Bleed] Mic no longer hears the system audio: passing mic audio through")
+        }
+        if final, stats.judgedFrames > 0 {
+            mclog(String(format: "[Bleed] Session total: %.0f s of mic audio judged while the far side talked, %.0f s silenced as bleed",
+                         Double(stats.judgedFrames) * 0.016, Double(stats.silencedFrames) * 0.016))
+        }
     }
 
     /// Session-relative seconds: the clock both pipelines stamp utterances with.

@@ -5,6 +5,27 @@ Auto-injected into every Claude session in this repo (SessionStart hook in
 Keep it short: current state, outstanding work, and the prompt to start from.
 The durable "why" behind choices goes in `decisions.md`, not here.
 
+## Current state (2026-12-02): transcript quality vs Granola (branch claude/quirky-babbage-kk49ze)
+
+Noah compared one call (two guests, Mac speakers) in MeetMouse and Granola. Granola read better:
+no echo of the guests in "You", his words intact, clean order, a few words right that we got
+wrong. MeetMouse only won on telling the two guests apart. Causes found in the code, and the plan:
+1. Order and cut lines: `splitByDiarization` put split parts back unsorted and cut by word count.
+   Keep `utterances` sorted; cut at sentence ends (`TranscriptReconciler.snappedCut`).
+2. Stop-time transcript pass (`Engine/TranscriptReconciler.swift`, pure logic, `tests/echo`):
+   with both channels complete, remove "You" sentences that repeat overlapping "Them" speech
+   (the live filter loses the race with the slower Them commit), cut copied runs out of mixed
+   sentences, and rejoin a sentence a short interjection had split.
+3. Bleed at the signal (`Engine/BleedSuppressor.swift`, pure DSP, `tests/bleed`): the system
+   audio is the reference; mic frames whose energy the far side explains are silenced before
+   ASR. Self-gating: does nothing until mic and system audio are measurably coupled. Kill
+   switch: `defaults write com.coach.MeetingCoach bleedSuppressor -bool NO`.
+4. Parakeet windows end at a pause before 15 s (`ParakeetPipeline`), so FluidAudio never has to
+   stitch two encoder chunks (suspected source of "It' msainly"-style garbles) and a line is
+   not cut mid-word at the 30 s cap.
+Not planned: custom-word biasing (TokenTax). Parakeet has no biasing; "Fix a misheard term" stays
+the answer.
+
 ## Current state (2026-11-28): speaker attribution, automatic names, automatic AI notes (branch claude/lucid-cannon-f4nonp)
 
 Same customer as 2026-11-24 wrote back after 0.37/0.38: (1) two named remote people still get each

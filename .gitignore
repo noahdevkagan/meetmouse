@@ -68,3 +68,4 @@ bench/asr-corpus/
 tests/claude-desktop/.build/
 
 tests/diarization/.build/
+tests/bleed/.build/

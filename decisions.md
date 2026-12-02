@@ -2686,3 +2686,64 @@ termination, and leftovers are judged by the writing pid, not only age); and non
 were rounded one by one, running the archive clock fast (fraction carried). Still open: a pass
 cancelled by the next meeting leaves that meeting's saved transcript on live labels.
 
+## 2026-12-02: Transcript quality against Granola: bleed at the signal, a Stop-time pass, pause-aligned windows
+
+Noah ran one call (two guests, Mac speakers) through MeetMouse and Granola. Granola read better:
+no guest sentences under "You", his own words intact, lines in order. MeetMouse only won on
+telling the two guests apart. Four causes were found by reading the code; each has its own fix.
+
+1. Out-of-order and cut lines. `splitByDiarization` returned a line's parts in place, each at its
+   own start time, so `utterances` stopped being sorted, and `insertUtterance` (which assumes a
+   sorted array) then put later lines in wrong places too. It also divided the words by each
+   voice's share of time, which cut mid-sentence. Now the array is re-sorted after a relabel and
+   the cut moves to the nearest sentence end (`TranscriptReconciler.snappedCut`), since word
+   timings are not available from the recogniser as we call it.
+
+2. Speaker bleed (this reverses the 2026-10-27 "no change without real hardware" position on a
+   signal-level gate). Every existing defence works on text after transcription and loses in
+   three known ways: the mic commits before the system channel has the words, bleed transcribes
+   worse than the clean stream, and a mixed sentence fails the match. `BleedSuppressor` works on
+   the audio with the system stream as reference: 16 ms frames, 11 bands; it learns the delay
+   (envelope correlation), the bleed level per band (median mic/system ratio while the far side
+   talks; head-room from the spread of the lower half, which the user's voice cannot inflate) and
+   the noise floor, and silences mic frames the far side accounts for. Chosen over a real echo
+   canceller because an adaptive filter needs sample-accurate alignment of two capture paths and
+   can diverge on double talk; a gate cannot corrupt audio it lets through. Chosen over Apple's
+   voice processing because that decision stands (it ducks the call).
+   Safety rules: nothing is silenced until coupling was confirmed three times; frames pass while
+   the far side is silent; the delay search does not go further back than -100 ms, because a
+   remote participant's speakers returning the user's voice puts it in the system stream after
+   the mic, and accepting that would silence the user; a path is dropped when the far side talks
+   and the mic no longer picks it up (not on poor correlation alone, which the user talking over
+   the far side also causes); kill switch `bleedSuppressor` in defaults. It is attached on every
+   output route, not only built-in speakers, because route detection misses external speakers
+   and the coupling test is the stronger signal.
+   Cost: mic lines arrive 0.5 s later (taken off their timestamps); when both talk at once and
+   the bleed is as loud as the user, about half of the user's words in that moment are silenced.
+   Measured only on simulated calls (`tests/bleed`): 96 to 100% of bleed energy removed with
+   synthetic and espeak voices in a small room, 88 to 98% in a very reverberant one, the user
+   alone untouched in all of them. Not run on a Mac or a real call: `tests/calls-manual.md`
+   scenario 9 is the check. EchoFilter, ShortEchoGate and the bleed gate stay as backstops.
+
+3. Stop-time pass (`TranscriptReconciler.finalize`, before the save and the notes). With both
+   channels complete the live rule is applied again (25% word edits against far lines within
+   3 s), which removes what lost the race. A "You" line spoken mostly while the far side was
+   talking is matched at 40%, and runs of 5 or more copied words are cut out of its sentences.
+   Words said after the far side finished keep the strict rule: repeating something back is
+   normal. A sentence split by a one-to-three-word interjection is rejoined (same speaker, first
+   half unfinished, gap of 2 s or less). Retracting lines live was rejected again for the 11-10
+   reason: signals and nudges have consumed them. So the live pane can still show an echo the
+   saved transcript no longer has.
+
+4. Pause-aligned Parakeet windows. FluidAudio runs windows over 15 s as several encoder chunks
+   and stitches tokens at the seams; "It' msainly"-style scrambles in long answers look like a
+   seam, though that is a guess from the output, not a measurement. Past 10 s a window is now
+   committed up to its longest recent pause (160 ms or more) and the rest carries on; with no
+   pause it grows as before and is cut at its quietest moment at 28 s instead of wherever the
+   30 s cap fell. A silent remainder is discarded, not transcribed. CI does not run `tests/asr`
+   (needs real hardware), so the first Mac push gate is the first WER check of this; the `long`
+   case's utterance band went from 1-4 to 1-6.
+
+Not done: custom-word biasing (a company name heard three different ways). Parakeet takes no
+vocabulary; "Fix a misheard term" remains the answer.
+

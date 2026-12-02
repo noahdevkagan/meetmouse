@@ -92,7 +92,7 @@ echo "--- [2/4] transcript (real-time audio)"
 asr_touched=0
 if [ -n "$upstream" ]; then
     if git diff --name-only "$upstream"..HEAD \
-        | grep -qE "AudioCapture|Parakeet|Transcriber|Echo|Diariz|tests/asr|tests/echo"; then
+        | grep -qE "AudioCapture|Parakeet|Transcriber|Echo|Bleed|Diariz|tests/asr|tests/echo"; then
         asr_touched=1
     fi
 else
@@ -115,6 +115,7 @@ else
     FAST=1 bash tests/asr/run.sh || { echo "TRANSCRIPT GATE FAILED"; exit 1; }
 fi
 bash tests/echo/run.sh || { echo "ECHO FILTER GATE FAILED"; exit 1; }
+bash tests/bleed/run.sh || { echo "SPEAKER BLEED GATE FAILED"; exit 1; }
 bash tests/micsilence/run.sh || { echo "MIC SILENCE GATE FAILED"; exit 1; }
 bash tests/download/run.sh || { echo "DOWNLOAD RETRY GATE FAILED"; exit 1; }
 bash tests/hygiene/run.sh || { echo "HYGIENE GATE FAILED"; exit 1; }
