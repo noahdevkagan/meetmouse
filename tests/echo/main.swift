@@ -638,6 +638,15 @@ do {
         line(110, 114, "Them 1", "prior firm's work it was fine."),
     ], dualChannel: true)
     check("rejoin: not across a long gap", gap.utterances.count == 3)
+    // A short answer given after the first line ended is not an
+    // interjection (recognisers without punctuation never "finish" a line).
+    let answer = TranscriptReconciler.finalize([
+        line(100, 104, "Them 1", "so how has the week been"),
+        line(104.4, 104.9, "You", "Good."),
+        line(105.2, 108, "Them 1", "great so let us start"),
+    ], dualChannel: true)
+    check("rejoin: an answer after the line ended stays in place",
+          shown(answer.utterances) == ["Them 1: so how has the week been", "You: Good.", "Them 1: great so let us start"])
 }
 
 // -- Order: start time, stable.

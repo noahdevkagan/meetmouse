@@ -222,8 +222,11 @@ enum TranscriptReconciler {
             // lines from others.
             var j = i + 1
             var between = 0
+            // Said WHILE x was being spoken. A word or two after x ended is
+            // an answer, and belongs between the two lines where it is.
             while j < list.count, list[j].speaker != x.speaker,
-                  between < 2, wordCount(list[j].text) <= interjectionWords {
+                  between < 2, wordCount(list[j].text) <= interjectionWords,
+                  list[j].t < x.endT {
                 between += 1
                 j += 1
             }
