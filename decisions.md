@@ -2747,3 +2747,18 @@ telling the two guests apart. Four causes were found by reading the code; each h
 Not done: custom-word biasing (a company name heard three different ways). Parakeet takes no
 vocabulary; "Fix a misheard term" remains the answer.
 
+
+## 2026-12-03: Team gets its own Settings tab
+
+The first team customer could not create a team for a week after buying. The server was checked
+end to end against production and works, and the code on /team-thanks is valid, so the fault is
+on the Mac, in UI nobody had looked at (no Mac in any session that built it). Every instruction
+said "Settings → Team" while Team was the fifth section of the General tab and Settings opened
+on AI; the code row and the member row each packed a field or four buttons into one 460 pt line;
+a team code pasted in the MeetMouse Unlimited window unlocked without mentioning teams. Which
+one stopped him is unknown. Decision: make the instructions true instead of rewording them
+everywhere (a Team tab, one field per row), remember the selected Settings tab
+(`settingsTab` default) so accepting a team code can point Settings at Team, and say on the
+team page what to do when "Open in MeetMouse" does nothing. Opening Settings from the URL
+handler was left out: `showSettingsWindow:` is not dependable on macOS 14 and the handler has
+no SwiftUI environment.

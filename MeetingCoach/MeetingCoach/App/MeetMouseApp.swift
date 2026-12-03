@@ -22,6 +22,8 @@ struct MeetMouseApp: App {
     @StateObject private var updateBadge: UpdateBadgeModel
     // Only job: meetmouse://unlock?code=… links from the website.
     @NSApplicationDelegateAdaptor(UnlockURLDelegate.self) private var unlockDelegate
+    // Settings tab; a team code being accepted points it at Team.
+    @AppStorage(TeamSpace.settingsTabKey) private var settingsTab = "ai"
 
     init() {
         DispatchQueue.global(qos: .utility).async { ClaudeAccount.removeStaleInstallerFiles() }
@@ -179,20 +181,26 @@ struct MeetMouseApp: App {
         }
         .windowResizability(.contentSize)
 
-        // Preferences (⌘,): General (transcript folder, detection behavior)
-        // and Stats (session trends + learned sensitivity).
+        // Preferences (⌘,): AI, General (transcript folder, detection
+        // behavior), Team, and Stats (session trends + learned sensitivity).
         Settings {
-            TabView {
+            TabView(selection: $settingsTab) {
                 AISettingsView(settings: settings, liveSession: liveSession)
                     .tabItem { Label("AI", systemImage: "sparkles") }
+                    .tag("ai")
                 GeneralSettingsView(detection: detection, settings: settings,
                                     updater: updaterController.updater)
                     .tabItem { Label("General", systemImage: "gear") }
+                    .tag("general")
+                TeamSettingsView()
+                    .tabItem { Label("Team", systemImage: "person.2") }
+                    .tag("team")
                 ScrollView {
                     SessionTrendsView()
                         .padding()
                 }
                 .tabItem { Label("Stats", systemImage: "chart.bar.xaxis") }
+                .tag("stats")
             }
             .frame(width: 460, height: 520)
         }
@@ -629,12 +637,13 @@ final class UnlockURLDelegate: NSObject, NSApplicationDelegate {
                 let ok = FreeTier.shared.handle(url: url)
                 let teamLicense = ok && !hadTeamLicense && FreeTier.shared.hasTeamLicense
                 NSApp.activate(ignoringOtherApps: true)
+                if teamLicense {
+                    TeamSpace.licenseTurnedOnAlert()
+                    continue
+                }
                 let alert = NSAlert()
-                alert.messageText = teamLicense ? "Your team license is on"
-                    : ok ? "MeetMouse Unlimited is unlocked" : "That unlock link didn't work"
-                alert.informativeText = teamLicense
-                    ? "Open Settings, go to Team, create your team and send the invite link to your teammates. Joining unlocks MeetMouse on their Macs."
-                    : ok
+                alert.messageText = ok ? "MeetMouse Unlimited is unlocked" : "That unlock link didn't work"
+                alert.informativeText = ok
                     ? "Record as many meetings as you like. Thanks for supporting MeetMouse."
                     : "Open MeetMouse Unlimited from the menu bar and paste your code instead."
                 alert.runModal()

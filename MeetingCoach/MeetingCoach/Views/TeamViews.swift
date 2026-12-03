@@ -133,6 +133,25 @@ final class TeamSpace {
 
     static let buyURL = URL(string: "https://meetmouse.com/team")!
 
+    /// Which Settings tab is selected ("ai", "general", "team", "stats").
+    static let settingsTabKey = "settingsTab"
+
+    /// Settings opens on the Team tab the next time it is shown.
+    static func selectSettingsTab() {
+        UserDefaults.standard.set("team", forKey: settingsTabKey)
+    }
+
+    /// Shown wherever a team code was just accepted outside the Team tab
+    /// (website button, MeetMouse Unlimited window): the code only allows
+    /// creating a team, so say where that happens.
+    static func licenseTurnedOnAlert() {
+        selectSettingsTab()
+        let alert = NSAlert()
+        alert.messageText = "Your team license is on"
+        alert.informativeText = "Next, create your team: open Settings (\u{2318},), click the Team tab, type a team name and click Create team. Then send the invite link to your teammates; joining unlocks MeetMouse on their Macs."
+        alert.runModal()
+    }
+
     func create(teamName: String, memberName: String) async throws {
         let created = try await service.create(teamName: teamName, memberName: memberName)
         try store.save(created)
@@ -274,6 +293,17 @@ final class TeamSpace {
 
 // MARK: - Settings
 
+/// The Team tab of Settings. Every instruction (website, thanks page,
+/// alerts) says "Settings → Team", so it is a tab of its own.
+struct TeamSettingsView: View {
+    var body: some View {
+        Form { TeamSettingsSection() }
+            .formStyle(.grouped)
+    }
+}
+
+/// One field per row: in a 460 pt form a labeled field that shares its row
+/// with two buttons is left with almost no width to type in.
 struct TeamSettingsSection: View {
     @State private var team = TeamSpace.shared
     @State private var memberName = TeamSpace.defaultMemberName
@@ -286,8 +316,8 @@ struct TeamSettingsSection: View {
     @State private var confirmingLeave = false
 
     var body: some View {
-        Section("Team") {
-            if let membership = team.membership {
+        if let membership = team.membership {
+            Section("Team") {
                 LabeledContent("Team") { Text(membership.teamName) }
                 LabeledContent("Sharing as") { Text(membership.memberName) }
                 Toggle("Share my meeting notes with the team automatically", isOn: Binding(
@@ -305,9 +335,12 @@ struct TeamSettingsSection: View {
                         team.copyInviteLink()
                         show("Invite link copied. Send it only to your team.")
                     }
+                }
+                HStack {
                     Button("Open team page") {
                         if let url = membership.pageURL { NSWorkspace.shared.open(url) }
                     }
+                    Spacer()
                     Button("Leave team…") { confirmingLeave = true }
                 }
                 .confirmationDialog("Leave \(membership.teamName)?", isPresented: $confirmingLeave,
@@ -324,38 +357,51 @@ struct TeamSettingsSection: View {
                 Text("While this is on, notes for meetings you record from now on go to the team page as soon as they're written. Teammates get the notes (summary, topics, next steps), never the transcript or coaching. Take any meeting off the page from its Shared with team menu, and share older meetings with Share with team. Notes are encrypted on this Mac and stay on the team page for a year. Anyone with the invite link can read and add notes, and joining unlocks MeetMouse for them.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            } else {
+            }
+        } else {
+            Section("You") {
                 TextField("Your name", text: $memberName)
+            }
+            Section("Start a team") {
                 if team.canCreateTeam {
-                    HStack {
-                        TextField("Team name", text: $teamName)
-                        Button("Create team") { create() }
-                            .disabled(busy || trimmed(teamName).isEmpty || trimmed(memberName).isEmpty)
-                    }
+                    TextField("Team name", text: $teamName)
+                        .onSubmit { create() }
+                    Button("Create team") { create() }
+                        .disabled(!canCreate)
+                    Text("Your team license is on. Name the team and click Create team; the invite link is copied for you to send to your teammates.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 } else {
+                    TextField("Team code", text: $teamCode, prompt: Text("TEAM-XXXX-XXXX"))
+                        .onSubmit { redeemTeamCode() }
                     HStack {
-                        TextField("Team code (TEAM-…)", text: $teamCode)
-                            .onSubmit { redeemTeamCode() }
                         Button("Unlock") { redeemTeamCode() }
                             .disabled(trimmed(teamCode).isEmpty)
                         Button("Buy a team license: $40") { NSWorkspace.shared.open(TeamSpace.buyURL) }
                     }
+                    Text("Starting a team takes a team license: $40 once, unlimited seats, bought by one person. Paste the code from the page you saw after paying, then name your team.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
+            }
+            Section("Join a team") {
+                TextField("Invite link", text: $inviteLink, prompt: Text("Paste the link a teammate sent you"))
+                    .onSubmit { join() }
                 HStack {
-                    TextField("Invite link from a teammate", text: $inviteLink)
-                        .onSubmit { join() }
-                    Button("Join") { join() }
+                    Button("Join team") { join() }
                         .disabled(busy || trimmed(inviteLink).isEmpty || trimmed(memberName).isEmpty)
                     if busy { ProgressView().controlSize(.small) }
                 }
                 statusLine
-                Text(team.canCreateTeam
-                     ? "A team gets one private page where everyone's meeting notes live. Create the team, then invite your teammates; joining unlocks MeetMouse on their Macs. Once on a team, notes for new meetings are shared automatically (you can turn that off)."
-                     : "A team gets one private page where everyone's shared meeting notes live. Starting a team takes a team license: $40 once, unlimited seats, bought by one person. Teammates don't need a code; joining with the invite link unlocks MeetMouse on their Macs.")
+                Text("A team gets one private page where everyone's shared meeting notes live. Teammates don't need a code: joining with the invite link unlocks MeetMouse on their Macs. Once on a team, notes for new meetings are shared automatically (you can turn that off).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    private var canCreate: Bool {
+        !busy && !trimmed(teamName).isEmpty && !trimmed(memberName).isEmpty
     }
 
     @ViewBuilder
@@ -382,11 +428,16 @@ struct TeamSettingsSection: View {
             teamCode = ""
             show("Team license is on. Name your team and click Create team.")
         } else {
-            show("That isn't a team code. It starts with TEAM- and is on the page you saw after paying.", isError: true)
+            show("That isn't a team code. It starts with TEAM- and is on the page you saw after paying (meetmouse.com/team-thanks).", isError: true)
         }
     }
 
     private func create() {
+        guard canCreate else {
+            if trimmed(teamName).isEmpty { show("Type a team name first.", isError: true) }
+            else if trimmed(memberName).isEmpty { show("Type your name first.", isError: true) }
+            return
+        }
         busy = true
         message = nil
         Task {

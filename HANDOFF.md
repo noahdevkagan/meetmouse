@@ -5,6 +5,32 @@ Auto-injected into every Claude session in this repo (SessionStart hook in
 Keep it short: current state, outstanding work, and the prompt to start from.
 The durable "why" behind choices goes in `decisions.md`, not here.
 
+## Current state (2026-12-03): team license customer can't create a team (branch claude/wonderful-edison-jonq2v)
+
+The first team customer bought on 2026-11-26, found his code on /team-thanks, and still reports
+(2026-11-27, 2026-12-01) that he can't create a team and that an invited teammate can't join.
+Audit, from a cloud session with no Mac:
+- Server is fine. Release 0.38.0's log shows migration 0003 applied and the `/t/*` and
+  `/api/teams/*` routes deployed. Against production: create 201, join 200, put note 201, list
+  200, delete 204, and the team page opens and decrypts in Chromium. The code on /team-thanks
+  hashes to `UsageGate.teamCodeHash`. One test team ("Audit test team (safe to delete)", no
+  notes) was left in production; the daily sweep removes it after 90 days.
+- So the break is on the Mac, where nobody has ever clicked the team UI. Found by reading:
+  1. Every instruction says "Settings → Team". Settings had the tabs AI, General, Stats and
+     opened on AI; Team was the fifth section of General.
+  2. The team-code row put a labeled field, "Unlock" and "Buy a team license: $40" in one
+     line of a 460 pt form, and the member row put four buttons in one line. Neither was ever
+     seen on a Mac; the field is the only flexible item in its row.
+  3. A team code pasted in the MeetMouse Unlimited window unlocked silently, with no word
+     about creating a team.
+  4. On the team page, "Open in MeetMouse" does nothing when the app is not installed, and in
+     0.37 or older it answers "That unlock link didn't work".
+  Which of these he hit is not known; he has not said what he sees.
+Plan (this branch): a Team tab in Settings with one field per row; Settings opens on it after a
+team code is accepted, wherever it was entered; the team page says what to do when the button
+does nothing. Then ask the customer for his version and a screenshot of the Team tab.
+Not checked: no Mac, so the new tab has only been compiled by CI, never looked at.
+
 ## Current state (2026-12-02): transcript quality vs Granola (branch claude/quirky-babbage-kk49ze)
 
 Noah compared one call (two guests, Mac speakers) in MeetMouse and Granola. Granola read better:

@@ -7,6 +7,11 @@ to commit subjects since the previous tag.
 
 Keep bullets short and user-facing — what changed for *them*, not how.
 
+## Unreleased
+
+- Teams has its own tab in Settings, with room to paste your team code, name the team and join by invite link. After a team code is accepted, MeetMouse tells you where to create the team and Settings opens on the Team tab.
+- The team page explains what to do when "Open in MeetMouse" does nothing (MeetMouse missing or out of date).
+
 ## 0.40.0 — 2026-12-03
 
 - Calls on your Mac's speakers: MeetMouse now keeps the other side's voice out of your microphone before it transcribes, instead of trying to spot the copied words afterwards. Fewer of their sentences show up under "You", and your own words are no longer transcribed out of two voices at once. If both of you talk at the same moment with the speakers turned up, some of your words in that moment can be missed. Headphones are unaffected.
