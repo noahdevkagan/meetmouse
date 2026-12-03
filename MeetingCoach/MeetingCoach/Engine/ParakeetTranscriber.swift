@@ -147,6 +147,35 @@ final class ParakeetPipeline: TranscriptionPipeline, @unchecked Sendable {
     private var inFlight = 0
     private let maxChunkSeconds = 30.0
     private let preRollSamples = 8_000         // 0.5s kept while waiting for voice
+    /// Samples in the window from before the first voiced buffer (pre-roll):
+    /// sample i of the window was heard at chunkStartedAt + (i - lead) / 16k.
+    private var leadSamples = 0
+
+    // Pause-aligned windows. FluidAudio runs windows over 15 s as several
+    // encoder chunks and stitches the tokens at the seams, and the 30 s cap
+    // cut wherever the clock said, mid-word included. Instead: once a window
+    // passes `splitAfterSeconds` it is committed up to its longest recent
+    // pause, and the rest carries on as the next window. Speech with a pause
+    // every few seconds (nearly all of it) therefore reaches the recogniser
+    // in windows that fit one encoder pass and end between words. Speech
+    // with no pause at all still grows as before, and is cut at its
+    // quietest moment at `splitByTimeSeconds` rather than at the cap.
+    private let splitAfterSeconds = 10.0
+    private let splitByTimeSeconds = 28.0
+    /// Latest cut position that keeps a window in one FluidAudio chunk.
+    private let onePassSeconds = 14.5
+
+    /// 16 kHz mono samples as they arrive, before anything else sees them
+    /// (the far side's reference for BleedSuppressor). Set before start().
+    var sampleTap: (([Float]) -> Void)?
+    /// Replaces arriving samples; may return fewer or more than it was
+    /// given (a delay line). Set before start().
+    var sampleFilter: (([Float]) -> [Float])?
+    /// Whatever `sampleFilter` still holds, asked for once at stop.
+    var sampleDrain: (() -> [Float])?
+    /// How far behind real time `sampleFilter`'s output runs; taken off
+    /// the timestamps so both channels stay on one clock.
+    var inputDelay: TimeInterval = 0
 
     /// Defaults are tuned for the microphone (room noise sets the floor).
     /// System audio is digitally silent between phrases and remote voices
@@ -195,6 +224,7 @@ final class ParakeetPipeline: TranscriptionPipeline, @unchecked Sendable {
             while withLock({ held }) {
                 try? await Task.sleep(for: .milliseconds(50))
             }
+            if let rest = sampleDrain?(), !rest.isEmpty { accept(rest) }
             await commit(force: true)
         }
     }
@@ -214,6 +244,17 @@ final class ParakeetPipeline: TranscriptionPipeline, @unchecked Sendable {
             guard let c = try? converter.resampleBuffer(buffer) else { return }
             converted = c
         }
+        sampleTap?(converted)
+        if let sampleFilter {
+            let filtered = sampleFilter(converted)
+            if !filtered.isEmpty { accept(filtered) }
+        } else {
+            accept(converted)
+        }
+    }
+
+    /// Take 16 kHz mono samples into the current window.
+    private func accept(_ converted: [Float]) {
         var rms: Float = 0
         converted.withUnsafeBufferPointer { ptr in
             guard let base = ptr.baseAddress, !ptr.isEmpty else { return }
@@ -223,7 +264,9 @@ final class ParakeetPipeline: TranscriptionPipeline, @unchecked Sendable {
         lock.lock()
         if rms > voiceFloor {
             if chunkStartedAt == nil {
-                chunkStartedAt = Date().addingTimeInterval(-Double(converted.count) / 16_000)
+                chunkStartedAt = Date().addingTimeInterval(
+                    -Double(converted.count) / 16_000 - inputDelay)
+                leadSamples = samples.count
             }
             lastVoiceAt = Date()
             // Only VOICED audio marks the window dirty. Silent buffers keep
@@ -315,6 +358,9 @@ final class ParakeetPipeline: TranscriptionPipeline, @unchecked Sendable {
             || (silenceFor > commitSilence
                 && (Self.endsSentence(lastPartial) || silenceFor > commitSilence * 3)) {
             await commit(force: false)
+        } else if duration > splitAfterSeconds,
+                  let cut = withLock({ pauseCut(mustCut: duration > splitByTimeSeconds) }) {
+            await commit(force: false, upTo: cut)
         } else if hasNew {
             // Partial-refresh throttle: every pass re-transcribes the whole
             // window, so cost per pass grows with window age (a 25s window
@@ -355,16 +401,114 @@ final class ParakeetPipeline: TranscriptionPipeline, @unchecked Sendable {
         return ".!?…".contains(last)
     }
 
-    private func commit(force: Bool) async {
+    /// Where to end the current window early: the middle of the longest
+    /// quiet stretch in its recent audio, as a sample index. nil when there
+    /// is no clear pause yet and `mustCut` is false. Call with the lock held.
+    private func pauseCut(mustCut: Bool) -> Int? {
+        let onePass = Int(onePassSeconds * 16_000)
+        // First choice: a pause that keeps the window in one encoder pass.
+        if let cut = pauseCut(before: min(samples.count, onePass), mustCut: false) { return cut }
+        guard samples.count > onePass else { return nil }
+        // Already too long for that: any recent pause, or at the time limit
+        // the quietest moment.
+        return pauseCut(before: samples.count, mustCut: mustCut)
+    }
+
+    private func pauseCut(before limit: Int, mustCut: Bool) -> Int? {
+        let frame = 320                                   // 20 ms
+        let from = max(leadSamples + 32_000, limit - 96_000)   // last 6 s, never the first 2 s
+        guard limit - from >= 16_000 else { return nil }
+        var levels: [Float] = []
+        levels.reserveCapacity((limit - from) / frame)
+        samples.withUnsafeBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return }
+            var i = from
+            while i + frame <= limit {
+                var rms: Float = 0
+                vDSP_rmsqv(base + i, 1, &rms, vDSP_Length(frame))
+                levels.append(rms)
+                i += frame
+            }
+        }
+        guard levels.count >= 10 else { return nil }
+        // Quiet relative to this speaker's own level: a remote voice and a
+        // room mic sit at very different absolute levels.
+        let loud = levels.sorted()[levels.count * 3 / 4]
+        let quiet = max(voiceFloor * 0.5, loud * 0.2)
+        var best: (start: Int, length: Int)?
+        var run = 0
+        for (i, level) in levels.enumerated() {
+            run = level < quiet ? run + 1 : 0
+            // ">=": of equally long pauses the later one, for a longer line.
+            if run > 0, run >= (best?.length ?? 0) { best = (i - run + 1, run) }
+        }
+        if let best, best.length >= 8 {                   // a pause of 160 ms or more
+            return from + (best.start + best.length / 2) * frame
+        }
+        guard mustCut else { return nil }
+        // No pause: the quietest 100 ms.
+        var lowest = Float.greatestFiniteMagnitude, at = 0
+        for i in 0...(levels.count - 5) {
+            let sum = levels[i..<(i + 5)].reduce(0, +)
+            if sum <= lowest { lowest = sum; at = i }
+        }
+        return from + (at + 2) * frame
+    }
+
+    /// Whether any 64 ms of `audio` is above the voice floor.
+    private func hasVoice(_ audio: [Float]) -> Bool {
+        let frame = 1_024
+        return audio.withUnsafeBufferPointer { ptr -> Bool in
+            guard let base = ptr.baseAddress else { return false }
+            var i = 0
+            while i + frame <= ptr.count {
+                var rms: Float = 0
+                vDSP_rmsqv(base + i, 1, &rms, vDSP_Length(frame))
+                if rms > voiceFloor { return true }
+                i += frame
+            }
+            return false
+        }
+    }
+
+    /// Commit the window. `upTo`: only its first `upTo` samples; the rest
+    /// stays as the start of the next window.
+    private func commit(force: Bool, upTo cut: Int? = nil) async {
+        let inputDelay = self.inputDelay
         let (snapshot, started, ended, reusable): ([Float], Date?, Date?, Bool) = withLock {
             guard force || chunkStartedAt != nil else { return ([], nil, nil, false) }
+            if let cut, let s = chunkStartedAt, cut > leadSamples, cut < samples.count {
+                let snap = Array(samples[..<cut])
+                let cutAt = s.addingTimeInterval(Double(cut - leadSamples) / 16_000)
+                samples.removeFirst(cut)
+                if hasVoice(samples) {
+                    // The remainder is a window of its own from the cut on.
+                    chunkStartedAt = cutAt
+                    leadSamples = 0
+                    newAudioSinceTick = true
+                    voicedSinceLastPartial = true
+                } else {
+                    // The speaker stopped at the pause: what is left is
+                    // silence, and transcribing silence invents words.
+                    if samples.count > preRollSamples {
+                        samples.removeFirst(samples.count - preRollSamples)
+                    }
+                    chunkStartedAt = nil
+                    lastVoiceAt = nil
+                    leadSamples = 0
+                    newAudioSinceTick = false
+                    voicedSinceLastPartial = false
+                }
+                return (snap, s, cutAt, false)
+            }
             let snap = samples
             let s = chunkStartedAt
-            let e = lastVoiceAt
+            let e = lastVoiceAt.map { $0.addingTimeInterval(-inputDelay) }
             let r = !voicedSinceLastPartial
             samples.removeAll(keepingCapacity: true)
             chunkStartedAt = nil
             lastVoiceAt = nil
+            leadSamples = 0
             newAudioSinceTick = false
             voicedSinceLastPartial = false
             return (snap, s, e, r)

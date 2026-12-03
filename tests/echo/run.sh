@@ -11,5 +11,6 @@ swiftc -O -o "$OUT/echocheck" \
   tests/echo/main.swift \
   MeetingCoach/MeetingCoach/Engine/EchoFilter.swift \
   MeetingCoach/MeetingCoach/Engine/ShortEchoGate.swift \
+  MeetingCoach/MeetingCoach/Engine/TranscriptReconciler.swift \
   MeetingCoach/MeetingCoach/Models/Utterance.swift
 "$OUT/echocheck"

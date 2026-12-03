@@ -38,8 +38,10 @@ Cases:
   transcribed — this case is why `commit(force:)` requires detected voice)
 - **cut** — `stop()` mid-speech: the tail must still flush as an
   utterance (regression test for the strong-capture flush in `stop()`)
-- **long** — 40s pause-free monologue: exercises the 30s window-cap
-  boundary; WER ≤ 5% proves no words are lost at the seam
+- **long** — 40s monologue with no commit-length pause: windows are cut
+  at the longest short pause once they pass 10s (so each fits one encoder
+  pass), or at the quietest moment by 28s; WER ≤ 5% proves no words are
+  lost at a cut
 - **fr** — four-turn French Parakeet v3 canary with a `fr` language hint;
   informational while its synthetic-voice baseline is established, and
   skipped when the Thomas macOS voice is unavailable
@@ -71,6 +73,21 @@ of the "You" channel. Covers: echoed sentence stripped from a mixed
 chunk, all-echo chunk dropped, genuine speech untouched, short
 backchannels always kept, the time window, ordered partial hypotheses, French
 coaching replies, unrelated/reordered words, ASR revisions, and evidence expiry.
+The same binary covers `TranscriptReconciler.swift`, the Stop-time pass:
+bleed that beat the far side's commit, a rough copy spoken over the far
+side (and the same words said afterwards, which stay), a copied run cut
+out of a mixed sentence, sentences rejoined across an interjection,
+time order, and where a line is cut between two speakers.
+
+`tests/bleed/run.sh` compiles the app's real `BleedSuppressor.swift` and
+runs it on a simulated call through speakers: two synthetic voices, a
+small room, the buffer timing of the two capture paths. It checks that
+bleed is silenced before recognition (95% of its energy), the user alone
+is untouched, the user talking over the far side is mostly kept, any
+sub-frame delay works, and that nothing is silenced on headphones, after
+headphones are plugged in mid-call, or when a remote participant's
+speakers return the user's own voice. Real 16 kHz WAVs can be passed with
+`BLEED_FAR=... BLEED_NEAR=...`. Both suites are pure logic and also run in CI.
 
 And `tests/hygiene/run.sh`: pure-logic checks compiling the app's real
 `TranscriptCleanup.swift` — the wake-word filter (stray "Siri"

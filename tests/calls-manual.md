@@ -176,6 +176,28 @@ continuously while alive, so the new watchdog treats a quiet stream as dead.
       separate "External Headphones" output): no tip
 - [ ] Mic-only session (Screen Recording off): no tip
 
+### 9. Speaker bleed is silenced before transcription (2026-12-02)
+
+Dual-channel call (Meet or Zoom), Parakeet engine, Mac speakers at normal
+volume, no headphones. Let the guest talk alone for 20 seconds first.
+
+- [ ] `/tmp/mc_debug.log` (or the app log) shows `[Bleed] Mic hears the system
+      audio (delay N ms, correlation 0.x)` within about 10 seconds of the guest
+      talking. No such line: the suppressor never engaged; note the route and
+      devices.
+- [ ] While the guest talks and you stay silent, no "You" lines appear.
+- [ ] Talk alone: your lines are complete, and appear about half a second later
+      than before.
+- [ ] Say a short sentence over the guest: it should still appear under "You".
+      With the volume at maximum, part of it may be missing (known cost).
+- [ ] Plug in headphones mid-call: the log shows `[Bleed] Mic no longer hears
+      the system audio` within about 10 seconds, and your lines are unaffected.
+- [ ] After Stop the log's `[Bleed] Session total` line gives seconds judged
+      and seconds silenced; `[VM] Stop-time transcript pass` appears if any
+      echoed words were removed from the saved transcript.
+- [ ] Kill switch if a call goes wrong:
+      `defaults write com.coach.MeetingCoach bleedSuppressor -bool NO`.
+
 ## Record of runs
 
 | Date | Build | Scenarios passed | Notes |

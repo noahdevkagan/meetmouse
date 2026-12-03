@@ -515,4 +515,162 @@ do {
           s.you == ["Right.", "Okay."] && s.late.isEmpty)
 }
 
+// ===================================================================
+// Stop-time pass (TranscriptReconciler): the same questions with both
+// channels complete. All text is made up.
+// ===================================================================
+
+func line(_ t: Double, _ end: Double, _ speaker: String, _ text: String) -> Utterance {
+    Utterance(t: t, speaker: speaker, text: text, endT: end)
+}
+func shown(_ list: [Utterance]) -> [String] { list.map { "\($0.speaker): \($0.text)" } }
+
+// -- The mic committed before the system channel had the words: live, the
+//    echo pool was empty and the bleed was saved as "You". With hindsight
+//    the far line overlaps it and carries the same words.
+do {
+    let r = TranscriptReconciler.finalize([
+        line(204, 209, "You", "So the cost basis for those lots gets reported differently now."),
+        line(203, 212, "Them 1", "So the cost basis for those lots gets reported differently now, which is why we check every row."),
+        line(214, 216, "You", "How many clients do you take on?"),
+    ], dualChannel: true)
+    check("hindsight: bleed that beat the far commit is removed",
+          shown(r.utterances) == [
+            "Them 1: So the cost basis for those lots gets reported differently now, which is why we check every row.",
+            "You: How many clients do you take on?"])
+    check("hindsight: reports removed words", r.echoWordsRemoved == 11)
+}
+
+// -- Bleed transcribes worse than the clean stream. Spoken over the far
+//    side, a rougher copy still counts (4 of 12 words differ here).
+do {
+    let far = line(60, 68, "Them", "We reconcile the files first and then walk through the open questions together on a call.")
+    let rough = line(61, 67, "You", "We reckon sell the files first and then walk through the open question together on call.")
+    let r = TranscriptReconciler.finalize([far, rough], dualChannel: true)
+    check("hindsight: rough copy spoken over the far side is removed", shown(r.utterances) == ["Them: " + far.text])
+    // The same rough words said well AFTER the far side finished are a person
+    // repeating something back, and stay.
+    let after = line(72, 78, "You", rough.text)
+    let kept = TranscriptReconciler.finalize([far, after], dualChannel: true)
+    check("hindsight: the same words said afterwards are kept", kept.utterances.count == 2)
+}
+
+// -- A reply that reuses the question's words is not echo.
+do {
+    let r = TranscriptReconciler.finalize([
+        line(10, 13, "Them", "Do you want to stay with the current provider?"),
+        line(13.6, 15, "You", "No. I would rather move everything over this year."),
+    ], dualChannel: true)
+    check("hindsight: a genuine reply is kept whole",
+          r.utterances.count == 2 && r.echoWordsRemoved == 0)
+}
+
+// -- One mic sentence holding the user's words and a copied run, with no
+//    punctuation between them.
+do {
+    let r = TranscriptReconciler.finalize([
+        line(30, 40, "Them 2", "The software handles the simple trades on its own but a bridge needs a person."),
+        line(31, 39, "You", "Okay that makes sense the software handles the simple trades on its own and what about fees?"),
+    ], dualChannel: true)
+    check("hindsight: copied run cut out of a mixed sentence",
+          r.utterances.last.map { $0.text == "Okay that makes sense and what about fees?" } ?? false)
+}
+
+// -- Short backchannels and far-side lines are never touched.
+do {
+    let input = [
+        line(5, 9, "Them", "Yeah okay that sounds right to me."),
+        line(6, 6.4, "You", "Yeah."),
+        line(7, 7.5, "You", "Okay."),
+    ]
+    let r = TranscriptReconciler.finalize(input, dualChannel: true)
+    check("hindsight: short backchannels kept", r.utterances.count == 3)
+}
+
+// -- Mic-only sessions have no second channel: nothing is compared.
+do {
+    let r = TranscriptReconciler.finalize([
+        line(5, 9, "Speaker 1", "We should look at the export together."),
+        line(5.5, 9, "Speaker 2", "We should look at the export together."),
+    ], dualChannel: false)
+    check("hindsight: off without a second channel", r.utterances.count == 2)
+}
+
+// -- A row the user labeled is left alone.
+do {
+    let far = line(60, 68, "Them", "We reconcile the files first and then walk through the open questions.")
+    let mine = line(61, 67, "You", "We reconcile the files first and then walk through the open questions.")
+    let r = TranscriptReconciler.finalize([far, mine], dualChannel: true, pinned: [mine.id])
+    check("hindsight: user-labeled row is kept", r.utterances.count == 2)
+}
+
+// -- A sentence split by an interjection reads as one line again.
+do {
+    let r = TranscriptReconciler.finalize([
+        line(100, 112, "Them 1", "When we looked at the prior firm's work most of the"),
+        line(105, 105.4, "You", "Yeah."),
+        line(112.3, 118, "Them 1", "rows in the export were classified wrong."),
+        line(119, 121, "You", "Got it."),
+    ], dualChannel: true)
+    check("rejoin: sentence cut by an interjection is one line",
+          shown(r.utterances) == [
+            "Them 1: When we looked at the prior firm's work most of the rows in the export were classified wrong.",
+            "You: Yeah.", "You: Got it."] && r.sentencesRejoined == 1)
+}
+do {
+    // A finished sentence, a different speaker carrying on, or a long gap:
+    // each is a real boundary.
+    let finished = TranscriptReconciler.finalize([
+        line(100, 104, "Them 1", "That covers the export."),
+        line(102, 102.4, "You", "Yeah."),
+        line(104.5, 108, "Them 1", "Next is the timeline."),
+    ], dualChannel: true)
+    check("rejoin: finished sentences stay separate", finished.utterances.count == 3)
+    let other = TranscriptReconciler.finalize([
+        line(100, 104, "Them 1", "When we looked at the"),
+        line(102, 102.4, "You", "Yeah."),
+        line(104.5, 108, "Them 2", "prior firm's work it was fine."),
+    ], dualChannel: true)
+    check("rejoin: never across two speakers", other.utterances.count == 3)
+    let gap = TranscriptReconciler.finalize([
+        line(100, 104, "Them 1", "When we looked at the"),
+        line(102, 102.4, "You", "Yeah."),
+        line(110, 114, "Them 1", "prior firm's work it was fine."),
+    ], dualChannel: true)
+    check("rejoin: not across a long gap", gap.utterances.count == 3)
+    // A short answer given after the first line ended is not an
+    // interjection (recognisers without punctuation never "finish" a line).
+    let answer = TranscriptReconciler.finalize([
+        line(100, 104, "Them 1", "so how has the week been"),
+        line(104.4, 104.9, "You", "Good."),
+        line(105.2, 108, "Them 1", "great so let us start"),
+    ], dualChannel: true)
+    check("rejoin: an answer after the line ended stays in place",
+          shown(answer.utterances) == ["Them 1: so how has the week been", "You: Good.", "Them 1: great so let us start"])
+}
+
+// -- Order: start time, stable.
+do {
+    let a = line(983, 990, "Them 2", "second"), b = line(972, 980, "Them 1", "first")
+    let c = line(983, 984, "You", "third")
+    check("order: sorted by start, ties keep arrival order",
+          TranscriptReconciler.sortedByTime([a, b, c]).map(\.text) == ["first", "second", "third"])
+}
+
+// -- Cutting a line between two speakers lands on a sentence end.
+do {
+    let words = "We do monthly check ins. Our lowest rate just went up and that is the plan."
+        .split(separator: " ")
+    // The time share says 7 words; the sentence ends after 5.
+    check("cut: moves to the nearest sentence end",
+          TranscriptReconciler.snappedCut(words: words, target: 7) == 5)
+    let flat = "one two three four five six seven eight".split(separator: " ")
+    check("cut: without punctuation the time share stands",
+          TranscriptReconciler.snappedCut(words: flat, target: 3) == 3)
+    let comma = "so that is the plan, and then we go through it".split(separator: " ")
+    check("cut: falls back to a comma", TranscriptReconciler.snappedCut(words: comma, target: 6) == 5)
+    check("cut: never empties either side",
+          TranscriptReconciler.snappedCut(words: "Yes. No.".split(separator: " "), target: 5) == 1)
+}
+
 exit(fail ? 1 : 0)

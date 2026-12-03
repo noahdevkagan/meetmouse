@@ -12,7 +12,7 @@ Gates:
   conv    : 4-8 utterances, WER <= 5%
   silence : exactly 0 utterances (hallucination guard)
   cut     : >= 1 utterance, WER <= 5% (stop-mid-speech tail flush)
-  long    : 1-4 utterances, WER <= 5% (30s window-cap boundary)
+  long    : 1-6 utterances, WER <= 5% (windows end at a pause; no words lost at a cut)
   hard    : NON-BLOCKING trend — the ~2-min two-speaker stress
             conversation (fast handoffs, backchannels, proper nouns,
             numbers, rate changes). Always exits 0; prints WER and a
@@ -84,8 +84,8 @@ def main():
         band = ">=1"
     elif case == "long":
         ref = refs["long"]["text"]
-        count_ok = 1 <= len(utts) <= 4
-        band = "1-4"
+        count_ok = 1 <= len(utts) <= 6
+        band = "1-6"
     elif case == "fr":
         keys = sorted((k for k in refs if re.fullmatch(r"fr\d+", k)),
                       key=lambda k: int(k[2:]))

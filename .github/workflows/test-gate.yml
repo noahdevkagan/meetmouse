@@ -66,9 +66,9 @@ jobs:
           path: MeetingCoach/build.log
           if-no-files-found: ignore
 
-      # The real-time ASR transcript + echo suites are NOT run here: on
+      # The real-time ASR transcript suite is NOT run here: on
       # virtualized CI runners Parakeet underruns and scores ~35% WER vs the
-      # 5% bar (validated 2026-07-17) — they need real hardware and stay in
+      # 5% bar (validated 2026-07-17) — it needs real hardware and stays in
       # the local push gate (scripts/push-gate.sh). CI enforces everything
       # deterministic.
       - uses: actions/setup-node@v4
@@ -90,6 +90,8 @@ jobs:
           bash tests/freetier/run.sh
           bash tests/hygiene/run.sh
           bash tests/micsilence/run.sh
+          bash tests/echo/run.sh
+          bash tests/bleed/run.sh
           bash tests/download/run.sh
 
       # Who-said-what on a scripted three-voice call, through the real
