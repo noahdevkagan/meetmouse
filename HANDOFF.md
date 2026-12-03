@@ -27,7 +27,9 @@ Not planned: custom-word biasing (TokenTax). Parakeet has no biasing; "Fix a mis
 the answer.
 Status: all four built and pushed (one commit); the macOS test gate on the branch is green (app
 builds; tests/session, tests/echo and tests/bleed pass there). Why and the safety rules:
-decisions.md 2026-12-02. Changelog notes are under `## Unreleased`; no PR, no release.
+decisions.md 2026-12-02. Released as 0.40.0 at Noah's request on 2026-12-03, knowing nothing had run
+on a Mac yet (PR merged to main; auto-release dispatches; the run waits for approval in the
+`release` environment).
 - Checked: `tests/echo` (Stop-time pass) and `tests/bleed` (simulated calls: 96 to 100% of bleed
   energy silenced, the user alone untouched, nothing silenced on headphones).
 - Not checked: no Mac, so no real call. The suppressor has never heard real speakers and a real
