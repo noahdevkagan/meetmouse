@@ -360,14 +360,19 @@ struct TeamSettingsSection: View {
             }
         } else {
             Section("You") {
-                TextField("Your name", text: $memberName)
+                TextField("Your name", text: $memberName, prompt: Text("Shown on notes you share"))
             }
             Section("Start a team") {
                 if team.canCreateTeam {
-                    TextField("Team name", text: $teamName)
+                    // A prompt, because an empty field in a grouped form is
+                    // invisible: the first customer saw a label, a greyed
+                    // Create team button and nowhere to type.
+                    TextField("Team name", text: $teamName, prompt: Text("Type a name, e.g. Acme Sales"))
                         .onSubmit { create() }
+                    // Stays clickable with an empty name: create() then says
+                    // what is missing instead of a button that does nothing.
                     Button("Create team") { create() }
-                        .disabled(!canCreate)
+                        .disabled(busy)
                     Text("Your team license is on. Name the team and click Create team; the invite link is copied for you to send to your teammates.")
                         .font(.caption)
                         .foregroundStyle(.secondary)

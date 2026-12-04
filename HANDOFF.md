@@ -29,6 +29,12 @@ Audit, from a cloud session with no Mac:
 Plan (this branch): a Team tab in Settings with one field per row; Settings opens on it after a
 team code is accepted, wherever it was entered; the team page says what to do when the button
 does nothing. Then ask the customer for his version and a screenshot of the Team tab.
+2026-12-04: the customer sent a screenshot (0.39.0). His license is on: the Team section shows
+"Team name" with a greyed "Create team" and "Invite link from a teammate" with a greyed "Join",
+and no visible place to type. The fields are there but an empty field in a grouped form draws
+nothing, so it reads as two dead buttons. Now each field has a placeholder and Create team stays
+clickable and says what is missing. Workaround on 0.39: click the blank space just left of
+"Create team" (or press Tab from Your name), type the name, then click Create team.
 Not checked: no Mac, so the new tab has only been compiled by CI, never looked at.
 
 ## Current state (2026-12-02): transcript quality vs Granola (branch claude/quirky-babbage-kk49ze)
