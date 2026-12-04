@@ -159,7 +159,10 @@ struct GiveMeetMouseView: View {
     }
 
     private func redeem() {
+        let hadTeamLicense = tier.hasTeamLicense
         codeRejected = !tier.unlock(code: code)
+        // A team code only allows creating a team; say where.
+        if !hadTeamLicense, tier.hasTeamLicense { TeamSpace.licenseTurnedOnAlert() }
     }
 }
 
@@ -211,8 +214,13 @@ struct AppSumoCodePrompt: View {
 
     private func redeem() {
         // A good code clears FreeTier.showAppSumoPrompt, which closes this sheet.
+        let hadTeamLicense = tier.hasTeamLicense
         if tier.unlock(code: code) {
             codeRejected = false
+            if !hadTeamLicense, tier.hasTeamLicense {
+                TeamSpace.licenseTurnedOnAlert()
+                return
+            }
             let alert = NSAlert()
             alert.messageText = "MeetMouse Unlimited is unlocked"
             alert.informativeText = "Record as many meetings as you like. Thanks for supporting MeetMouse."

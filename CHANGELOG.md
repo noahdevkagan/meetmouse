@@ -13,6 +13,8 @@ Keep bullets short and user-facing — what changed for *them*, not how.
 - When a meeting ends, the transcript is checked once more for lines under "You" that repeat what the other side was saying at that moment, and those are removed before it is saved and before the notes are written.
 - Transcript lines stay in time order, a line is no longer handed to the next speaker halfway through a sentence, and a sentence that a short "yeah" had split in two reads as one line again.
 - Long stretches of speech are transcribed in pieces that end at a pause, which should mean fewer scrambled words in long answers.
+- Teams fix: the boxes for the team name and the invite link were invisible until you typed in them, so Create team and Join looked switched off. Teams now has its own tab in Settings, every box shows where to type, and Create team tells you what is missing. After a team code is accepted, MeetMouse tells you where to create the team and Settings opens on the Team tab.
+- The team page explains what to do when "Open in MeetMouse" does nothing (MeetMouse missing or out of date).
 
 ## 0.39.0 — 2026-11-29
 
