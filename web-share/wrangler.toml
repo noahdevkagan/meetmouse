@@ -27,6 +27,29 @@ namespace_id = "684231507"
   limit = 10
   period = 60
 
+# Sync sign-in: per-IP cap on sign-in emails and code/link attempts
+# (the per-address cap lives in D1).
+[[ratelimits]]
+name = "AUTH_RATE_LIMITER"
+namespace_id = "684231508"
+
+  [ratelimits.simple]
+  limit = 10
+  period = 60
+
+# Mouse+Rhino Sync. Secrets (wrangler secret put): STRIPE_SECRET_KEY,
+# STRIPE_WEBHOOK_SECRET, RESEND_API_KEY. Everything fails closed (503)
+# until they are set. Live Stripe keys also need STRIPE_LIVE = "true".
+[vars]
+PUBLIC_BASE_URL = "https://meetmouse.com"
+EMAIL_PROVIDER = "resend"
+EMAIL_FROM = "MeetMouse <signin@meetmouse.com>"
+SYNC_GRACE_DAYS = "3"
+# STRIPE_PRICE_MONTHLY = "price_..."      # $5/month recurring price
+# STRIPE_PRICE_ANNUAL = "price_..."       # $48/year recurring price
+# STRIPE_FOUNDER_PROMO_ID = "promo_..."   # promotion code for the $3/mo founders' price
+# FOUNDER_EMAILS = ""                     # stopgap list until founder proof exists
+
 [[rules]]
 type = "Text"
 globs = ["**/*.html", "**/*.css", "**/*.js.txt"]
@@ -60,6 +83,31 @@ zone_name = "meetmouse.com"
 
 [[routes]]
 pattern = "meetmouse.com/api/teams/*"
+zone_name = "meetmouse.com"
+
+# Mouse+Rhino Sync: accounts, sign-in pages, billing, Stripe webhook.
+[[routes]]
+pattern = "meetmouse.com/api/auth/*"
+zone_name = "meetmouse.com"
+
+[[routes]]
+pattern = "meetmouse.com/api/me"
+zone_name = "meetmouse.com"
+
+[[routes]]
+pattern = "meetmouse.com/api/billing/*"
+zone_name = "meetmouse.com"
+
+[[routes]]
+pattern = "meetmouse.com/api/stripe/*"
+zone_name = "meetmouse.com"
+
+[[routes]]
+pattern = "meetmouse.com/auth/*"
+zone_name = "meetmouse.com"
+
+[[routes]]
+pattern = "meetmouse.com/billing/*"
 zone_name = "meetmouse.com"
 
 # Legacy host: links created before 0.32 (and their revocation tokens) live

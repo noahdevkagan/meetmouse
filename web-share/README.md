@@ -78,3 +78,44 @@ against an in-memory database (needs Playwright; not part of `npm test`).
 Point a dev build at a local Worker with `MC_TEAM_API_BASE_URL` and
 `MC_TEAM_PAGE_BASE_URL`.
 
+
+## Sync accounts (Mouse+Rhino Sync)
+
+One $5/mo or $48/yr subscription covers MeetMouse and Rhino. Migration
+`0004_accounts.sql` adds `accounts`, `login_tokens`, `sessions`, `devices`,
+`subscriptions` and `stripe_events`. Every secret (link token, code, app
+grant, session) is stored only as a SHA-256 hash.
+
+| Route | What it does |
+|---|---|
+| `POST /api/auth/start` `{email, app, returnUrl?, challenge?}` | Emails a 6-digit code and a link. 5 per address per hour, 10/min per IP. |
+| `POST /api/auth/verify` `{email, code, device?}` | Code → `{session}`. 15-minute expiry, single use, 5 attempts. |
+| `GET/POST /auth/link?t=` | Link page; the POST (a "Continue" click, so mail scanners can't burn it) redeems the token. With `meetmouse://` or `rhino://` as `returnUrl` it redirects there with `?grant=`; otherwise it sets the `mm_session` cookie. |
+| `POST /api/auth/exchange` `{grant, verifier, device?}` | App trades the grant for a session. `challenge` = base64url(SHA-256(verifier)), required for app return URLs. |
+| `POST /api/auth/logout` | Ends the session (and forgets its device). |
+| `GET /api/me` | `{email, entitled, plan, status, renews_at, cancel_at_period_end, founder, apps}`. What both apps call. |
+| `POST /api/billing/checkout` `{plan: monthly\|annual, founder?}` | Stripe Checkout URL: 14-day trial (first subscription only), card required. |
+| `POST /api/billing/portal` | Stripe Billing Portal URL. |
+| `POST /api/stripe/webhook` | Signed (`Stripe-Signature`, 5-minute tolerance). Handles `checkout.session.completed`, `customer.subscription.created/updated/deleted`, `invoice.payment_failed`. Duplicate and out-of-order events are ignored. |
+
+Apps send `Authorization: Bearer <session>`; the browser uses the cookie,
+and cookie POSTs must come from the same origin.
+
+**Entitled** = `trialing` or `active`, or `past_due` for `SYNC_GRACE_DAYS`
+(default 3) after the first failed payment. A period that ended more than
+the grace window ago never counts, in case a renewal webhook was lost.
+
+**Config.** Secrets: `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`,
+`RESEND_API_KEY`. Vars: `STRIPE_PRICE_MONTHLY`, `STRIPE_PRICE_ANNUAL`,
+optional `STRIPE_FOUNDER_PROMO_ID` and `FOUNDER_EMAILS`, plus
+`EMAIL_PROVIDER`/`EMAIL_FROM`/`PUBLIC_BASE_URL` in `wrangler.toml`. Without
+them the routes answer 503. Live keys (`sk_live_`/`rk_live_`) are refused
+unless `STRIPE_LIVE = "true"`. The webhook endpoint in Stripe is
+`https://meetmouse.com/api/stripe/webhook` with the five events above.
+
+**Founders' price.** `{founder: true}` applies `STRIPE_FOUNDER_PROMO_ID`.
+Proving a prior $20 or AppSumo purchase server-side isn't possible yet, so
+only addresses in `FOUNDER_EMAILS` qualify (TODO in `billing.js`).
+
+`npm test` covers sign-in, signed webhook fixtures (Stripe API stubbed) and
+entitlement (`test/accounts.test.mjs`, `test/billing.test.mjs`).
