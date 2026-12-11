@@ -20,6 +20,13 @@ database_name = "meetingcoach-shares"
 database_id = "2a547855-1861-44cc-854d-37fa910d3468"
 migrations_dir = "migrations"
 
+# Mouse+Rhino Sync: sealed items (ciphertext only; keys never reach the
+# Worker). Create the bucket once before the first deploy:
+#   wrangler r2 bucket create meetmouse-sync
+[[r2_buckets]]
+binding = "SYNC_BUCKET"
+bucket_name = "meetmouse-sync"
+
 [[ratelimits]]
 name = "CREATE_RATE_LIMITER"
 # Unique to this account; Cloudflare uses it only to isolate this counter.
@@ -103,6 +110,10 @@ zone_name = "meetmouse.com"
 
 [[routes]]
 pattern = "meetmouse.com/api/stripe/*"
+zone_name = "meetmouse.com"
+
+[[routes]]
+pattern = "meetmouse.com/api/sync/*"
 zone_name = "meetmouse.com"
 
 [[routes]]
