@@ -31,9 +31,19 @@ Before it can go live (Noah), on top of PR 1's list:
    local D1) → recovery key → uploads; then a second user account on the same Mac with the
    recovery key to check restore.
 
+Review fixes (Dec 11, /code-review high): setup no longer cancels itself after Checkout and is
+serialized; the Keychain key is tied to its envelope by fingerprint (checked at setup and every
+pass; Start over elsewhere → enter the new recovery key); the unconfirmed recovery key is kept
+until "I saved it"; retry backoff survives rescans; restore cursor stops at a failed item;
+deletes queue while Sync is off and scans delete meetings gone from disk; a duplicate remote
+copy no longer steals the local link; Private-switch meetings never sync (and come off the
+server when made private); scans skip unchanged files; R2 keyed per write with conditional D1
+writes (PUT/DELETE race); checkout 409 shows the server message.
+
 Known limits: restore only fetches meetings this Mac lacks (never overwrites or deletes a
 local file; remote deletes don't delete locally); last write wins across Macs; meetings over
-8 MB sealed are skipped; Private-switch meetings DO sync (it's the user's own backup).
+8 MB sealed are skipped; an imported meeting uploaded from two Macs under two names is stored
+twice (each Mac keeps its own link).
 
 Next: PR 3 web app (decrypt with WebCrypto, format in SyncCore.swift header), PR 4 Rhino,
 PR 5 Teams.

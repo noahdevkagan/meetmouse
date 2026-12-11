@@ -112,6 +112,14 @@ enum SyncCrypto {
     static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
+
+    /// Names the envelope this Mac's account key came from. Kept beside the
+    /// key so a key left over from before a Start over (on any Mac) or from
+    /// another account is noticed and dropped instead of sealing meetings
+    /// nobody else can open.
+    static func envelopeFingerprint(_ envelope: SyncKeyEnvelope) -> String {
+        sha256Hex(Data("\(envelope.v)|\(envelope.salt)|\(envelope.nonce)|\(envelope.ciphertext)".utf8))
+    }
 }
 
 struct SyncKeyEnvelope: Codable, Equatable, Sendable {
@@ -182,7 +190,9 @@ struct SyncMeetingPayload: Codable, Equatable, Sendable {
 
     /// Changes whenever the content that matters changes, so an edit or
     /// notes generated later upload a new version.
-    var contentHash: String {
+    var contentHash: String { Self.contentHash(markdown: markdown, chat: chat) }
+
+    static func contentHash(markdown: String, chat: String?) -> String {
         SyncCrypto.sha256Hex(Data((markdown + "\u{0}" + (chat ?? "")).utf8))
     }
 
@@ -231,6 +241,23 @@ struct SyncLedger: Codable, Equatable, Sendable {
     var queue: [Job] = []
     /// Last change seq seen from the server (for restore).
     var cursor = 0
+    /// Remote items this Mac has but under another item (the same imported
+    /// meeting uploaded from two Macs under two names): not fetched again.
+    var knownRemote: Set<String> = []
+    /// File name → modification date and size of the .md and chat at the
+    /// last scan, so a scan only reads files that changed.
+    var signatures: [String: String] = [:]
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        entries = try c.decodeIfPresent([String: Entry].self, forKey: .entries) ?? [:]
+        queue = try c.decodeIfPresent([Job].self, forKey: .queue) ?? []
+        cursor = try c.decodeIfPresent(Int.self, forKey: .cursor) ?? 0
+        knownRemote = try c.decodeIfPresent(Set<String>.self, forKey: .knownRemote) ?? []
+        signatures = try c.decodeIfPresent([String: String].self, forKey: .signatures) ?? [:]
+    }
 
     static let maxAttempts = 12
 
@@ -249,10 +276,57 @@ struct SyncLedger: Codable, Equatable, Sendable {
         return true
     }
 
+    /// A job already waiting for the same file and operation is kept as it
+    /// is, so its backoff survives the next scan queueing it again.
     mutating func enqueue(_ fileName: String, _ operation: Operation) {
+        if queue.contains(where: { $0.fileName == fileName && $0.operation == operation }) { return }
         queue.removeAll { $0.fileName == fileName }
         if operation == .delete && entries[fileName] == nil { return }
         queue.append(Job(fileName: fileName, operation: operation))
+    }
+
+    /// One session file as a scan saw it. `hash` is nil when the file was
+    /// not read (unchanged since the last scan, or private).
+    struct Scanned: Sendable {
+        var fileName: String
+        var signature: String
+        var hash: String?
+    }
+
+    /// Applies a scan of the sessions folder: changed files upload, private
+    /// meetings never do (and come off the server if they were synced), and
+    /// meetings deleted from this Mac come off the server. `missing` must be
+    /// files checked to be gone, not merely unlisted.
+    mutating func applyScan(_ files: [Scanned], missing: [String], isPrivate: (String) -> Bool) {
+        for file in files {
+            if isPrivate(file.fileName) {
+                queue.removeAll { $0.fileName == file.fileName && $0.operation == .upload }
+                if entries[file.fileName] != nil { enqueue(file.fileName, .delete) }
+                signatures[file.fileName] = nil   // read again if it stops being private
+                continue
+            }
+            guard let hash = file.hash else { continue }
+            noteContent(fileName: file.fileName, hash: hash)
+            signatures[file.fileName] = file.signature
+        }
+        for name in missing {
+            signatures[name] = nil
+            if entries[name] != nil { enqueue(name, .delete) } else { drop(name) }
+        }
+    }
+
+    /// A meeting fetched from the server that this Mac now has as
+    /// `fileName`. When that file already belongs to another item (this
+    /// Mac uploaded its own copy), keep that link and just remember the
+    /// remote one so it isn't fetched again.
+    mutating func recordRestored(fileName: String, itemID: String, hash: String, version: Int?) {
+        if let existing = entries[fileName], existing.itemID != itemID {
+            knownRemote.insert(itemID)
+            return
+        }
+        entries[fileName] = Entry(itemID: itemID, hash: hash, version: version)
+        // Hash it on the next scan: a local copy that differs uploads.
+        signatures[fileName] = nil
     }
 
     func nextJob(now: Date) -> Job? {
@@ -289,7 +363,7 @@ struct SyncLedger: Codable, Equatable, Sendable {
         min(30 * pow(2, Double(max(0, attempts - 1))), 6 * 60 * 60)
     }
 
-    var knownItemIDs: Set<String> { Set(entries.values.map(\.itemID)) }
+    var knownItemIDs: Set<String> { Set(entries.values.map(\.itemID)).union(knownRemote) }
 }
 
 /// Restore on a new Mac: which remote items to fetch, and whether a fetched

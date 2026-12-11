@@ -1,5 +1,5 @@
 -- Mouse+Rhino Sync storage. The sealed bytes live in R2 (SYNC_BUCKET, key
--- sync/<account_id>/<app>/<item_id>); D1 keeps only what the server needs
+-- sync/<account_id>/<app>/<item_id>/<seq of the write>); D1 keeps only what the server needs
 -- to hand out changes: no titles, no file names, no plaintext of any kind.
 -- item_id is chosen by the app (an HMAC of the meeting under the account
 -- key), so it says nothing about the meeting either.

@@ -85,11 +85,14 @@ struct SyncService: Sendable {
     /// Stripe Checkout (or the Billing Portal when the account already has
     /// a subscription), opened in the browser.
     func checkoutURL(token: String, plan: String = "monthly") async throws -> URL {
-        struct Reply: Decodable { let url: String }
+        // A 409 carries the billing page's url when there's already a
+        // subscription, or just an error message when there's nothing to open.
+        struct Reply: Decodable { let url: String?; let error: String? }
         let data = try await json("api/billing/checkout", method: "POST", body: ["plan": plan],
                                   token: token, expecting: [200, 409])
-        guard let url = URL(string: try JSONDecoder().decode(Reply.self, from: data).url) else {
-            throw Failure.server(status: 200, message: "No checkout link.")
+        let reply = try? JSONDecoder().decode(Reply.self, from: data)
+        guard let link = reply?.url, let url = URL(string: link) else {
+            throw Failure.server(status: 409, message: reply?.error ?? "No checkout link.")
         }
         return url
     }

@@ -12,6 +12,9 @@ enum SyncKeychain {
     private static let service = "com.coach.MeetingCoach.sync"
     static let sessionAccount = "session"
     static let accountKeyAccount = "account-key"
+    /// The recovery key shown at setup, kept until the person ticks "I saved
+    /// it": quitting before Done shows it again instead of losing it.
+    static let unconfirmedRecoveryAccount = "recovery-key-unconfirmed"
 
     private static func query(_ account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
@@ -71,6 +74,9 @@ final class SyncManager {
 
     static let enabledKey = "syncEnabled"
     static let emailKey = "syncEmail"
+    /// `SyncCrypto.envelopeFingerprint` of the envelope the Keychain key
+    /// belongs to.
+    static let keyFingerprintKey = "syncKeyFingerprint"
     nonisolated static let app = "meetmouse"
     static let deviceName = Host.current().localizedName ?? "Mac"
 
@@ -81,6 +87,7 @@ final class SyncManager {
     private var running = false
     private var rerun = false
     private var pollTask: Task<Void, Never>?
+    private var setupTask: Task<Void, Never>?
 
     var isOn: Bool { stage == .on }
 
@@ -102,10 +109,17 @@ final class SyncManager {
             guard let url = note.object as? URL else { return }
             Task { @MainActor [weak self] in self?.meetingDeleted(url) }
         }
+        // Saved with the Private switch on: the scan keeps it off the server.
+        NotificationCenter.default.addObserver(
+            forName: TeamSpace.savedPrivate, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in await self?.syncNow() }
+        }
 
         if UserDefaults.standard.bool(forKey: Self.enabledKey),
            SyncKeychain.read(SyncKeychain.sessionAccount) != nil,
-           SyncKeychain.read(SyncKeychain.accountKeyAccount) != nil {
+           SyncKeychain.read(SyncKeychain.accountKeyAccount) != nil,
+           SyncKeychain.read(SyncKeychain.unconfirmedRecoveryAccount) == nil {
             stage = .on
             startLoop()
         } else if SyncKeychain.read(SyncKeychain.sessionAccount) != nil {
@@ -193,7 +207,7 @@ final class SyncManager {
             }
             do {
                 let key = try SyncCrypto.openEnvelope(envelope, recoveryKey: recovery)
-                SyncKeychain.save(key, SyncKeychain.accountKeyAccount)
+                self.saveAccountKey(key, envelope: envelope)
                 self.turnOn()
                 self.show("Sync is on. Your meetings from your other Mac are coming down now.")
             } catch {
@@ -203,6 +217,7 @@ final class SyncManager {
     }
 
     func recoveryKeySaved() {
+        SyncKeychain.delete(SyncKeychain.unconfirmedRecoveryAccount)
         turnOn()
         show("Sync is on. Your meetings upload in the background.")
     }
@@ -213,15 +228,25 @@ final class SyncManager {
         guard let token else { return useDifferentEmail() }
         run {
             try await self.service.deleteEverything(token: token)
-            SyncKeychain.delete(SyncKeychain.accountKeyAccount)
-            self.ledger = SyncLedger()
-            self.saveLedger()
+            self.dropAccountKey()
             await self.continueSetup()
         }
     }
 
-    /// Where setup goes next, from the server's view of the account.
+    /// Where setup goes next, from the server's view of the account. One
+    /// at a time: the Checkout poll and "check again" can both ask, and a
+    /// second pass racing the first would hit its own envelope's 409. The
+    /// work runs in its own task, so cancelling a caller (the poll) can't
+    /// cancel it halfway.
     private func continueSetup() async {
+        if let setupTask { return await setupTask.value }
+        let task = Task { @MainActor in await self.continueSetupOnce() }
+        setupTask = task
+        await task.value
+        setupTask = nil
+    }
+
+    private func continueSetupOnce() async {
         guard let token else { stage = .off; return }
         do {
             let me = try await service.me(token: token)
@@ -230,13 +255,26 @@ final class SyncManager {
                 if stage != .subscribe { stage = .subscribe }
                 return
             }
-            stopPolling()
+            // No stopPolling() here: this may be running for the poll, which
+            // ends by itself once the stage leaves .subscribe.
             let envelope = try await service.keyEnvelope(token: token)
+            if let envelope, SyncKeychain.read(SyncKeychain.accountKeyAccount) != nil,
+               UserDefaults.standard.string(forKey: Self.keyFingerprintKey) != SyncCrypto.envelopeFingerprint(envelope) {
+                // A key from before a Start over (here or on another Mac) or
+                // from another account: it opens nothing on the server.
+                dropAccountKey()
+            }
             let localKey = SyncKeychain.read(SyncKeychain.accountKeyAccount)
             switch (envelope, localKey) {
             case (.some, .some):
-                // This Mac already holds the key (turned Sync off and on).
-                turnOn()
+                if let unconfirmed = SyncKeychain.read(SyncKeychain.unconfirmedRecoveryAccount)
+                    .flatMap({ String(data: $0, encoding: .utf8) }) {
+                    // Quit before "I saved it": show the same key again.
+                    stage = .saveRecoveryKey(unconfirmed)
+                } else {
+                    // This Mac already holds the key (turned Sync off and on).
+                    turnOn()
+                }
             case (.some, .none):
                 stage = .enterRecoveryKey
             case (.none, _):
@@ -252,10 +290,11 @@ final class SyncManager {
                     stage = .enterRecoveryKey
                     return
                 }
-                SyncKeychain.save(accountKey, SyncKeychain.accountKeyAccount)
-                ledger = SyncLedger()
-                saveLedger()
-                stage = .saveRecoveryKey(RecoveryKey.format(recovery))
+                dropAccountKey()
+                saveAccountKey(accountKey, envelope: sealed)
+                let shown = RecoveryKey.format(recovery)
+                SyncKeychain.save(Data(shown.utf8), SyncKeychain.unconfirmedRecoveryAccount)
+                stage = .saveRecoveryKey(shown)
             }
         } catch SyncService.Failure.signedOut {
             SyncKeychain.delete(SyncKeychain.sessionAccount)
@@ -280,6 +319,23 @@ final class SyncManager {
     private func stopPolling() {
         pollTask?.cancel()
         pollTask = nil
+    }
+
+    private func saveAccountKey(_ key: Data, envelope: SyncKeyEnvelope) {
+        SyncKeychain.save(key, SyncKeychain.accountKeyAccount)
+        UserDefaults.standard.set(SyncCrypto.envelopeFingerprint(envelope), forKey: Self.keyFingerprintKey)
+    }
+
+    /// Forgets the account key and everything recorded under it. Meetings
+    /// on this Mac are untouched.
+    private func dropAccountKey() {
+        SyncKeychain.delete(SyncKeychain.accountKeyAccount)
+        SyncKeychain.delete(SyncKeychain.unconfirmedRecoveryAccount)
+        UserDefaults.standard.removeObject(forKey: Self.keyFingerprintKey)
+        ledger = SyncLedger()
+        saveLedger()
+        syncedFiles = []
+        pendingCount = 0
     }
 
     private func turnOn() {
@@ -328,11 +384,47 @@ final class SyncManager {
         defer { running = false }
         repeat {
             rerun = false
+            guard await keyStillCurrent() else { break }
             await scan()
             await pull()
             await drainQueue()
         } while rerun && stage == .on
         refreshIndicators()
+    }
+
+    /// Start over on another Mac replaces the envelope (and wipes the
+    /// items); a Mac still holding the old key would upload meetings nobody
+    /// else can open, and read nothing. Checked before every pass.
+    private func keyStillCurrent() async -> Bool {
+        guard let token else { return false }
+        let envelope: SyncKeyEnvelope?
+        do {
+            envelope = try await service.keyEnvelope(token: token)
+        } catch SyncService.Failure.signedOut {
+            signedOut()
+            return false
+        } catch {
+            return true   // offline or a hiccup: the uploads will just retry
+        }
+        if let envelope,
+           UserDefaults.standard.string(forKey: Self.keyFingerprintKey) == SyncCrypto.envelopeFingerprint(envelope) {
+            return true
+        }
+        dropAccountKey()
+        UserDefaults.standard.set(false, forKey: Self.enabledKey)
+        stage = .off
+        show("Sync was reset from another Mac. Enter the new recovery key to keep syncing.", error: true)
+        // Its own task: this may be running inside the loop task, which
+        // turning on again cancels.
+        Task { @MainActor in await self.continueSetup() }
+        return false
+    }
+
+    private func signedOut() {
+        stage = .off
+        UserDefaults.standard.set(false, forKey: Self.enabledKey)
+        SyncKeychain.delete(SyncKeychain.sessionAccount)
+        show("Sync signed out. Type your email to sign in again.", error: true)
     }
 
     /// A meeting's notes were written: upload it now.
@@ -341,19 +433,28 @@ final class SyncManager {
         Task { await syncNow() }
     }
 
+    /// Queued even while Sync is off (nothing is sent until it's on), so
+    /// a meeting deleted then never lingers on the server.
     func meetingDeleted(_ url: URL) {
-        guard stage == .on else { return }
         ledger.enqueue(url.lastPathComponent, .delete)
         saveLedger()
+        guard stage == .on else { return }
         Task { await syncNow() }
     }
 
-    /// Queues every session file whose content differs from what was sent:
-    /// the backfill of older meetings, and edits or notes written later.
+    /// Queues every session file whose content differs from what was sent
+    /// (the backfill of older meetings, and edits or notes written later),
+    /// keeps private meetings off the server and takes deleted ones off.
+    /// Files whose size and date haven't changed since the last scan aren't
+    /// read again.
     private func scan() async {
         let dir = AppSupport.sessionsDir
-        let hashes = await Task.detached { Self.contentHashes(in: dir) }.value
-        for (fileName, hash) in hashes { ledger.noteContent(fileName: fileName, hash: hash) }
+        let known = ledger.signatures
+        let tracked = Set(ledger.entries.keys).union(ledger.queue.map(\.fileName))
+        let result = await Task.detached { Self.scanFiles(in: dir, known: known, tracked: tracked) }.value
+        let team = TeamSpace.shared
+        ledger.applyScan(result.files, missing: result.missing,
+                         isPrivate: { team.isPrivate(dir.appendingPathComponent($0)) })
         saveLedger()
     }
 
@@ -367,6 +468,10 @@ final class SyncManager {
                 switch job.operation {
                 case .upload:
                     let file = dir.appendingPathComponent(job.fileName)
+                    if TeamSpace.shared.isPrivate(file) {
+                        ledger.drop(job.fileName)   // the next scan deletes it if it was synced
+                        continue
+                    }
                     guard let prepared = try await Task.detached(operation: {
                         try Self.sealedMeeting(at: file, accountKey: accountKey, itemID: itemID)
                     }).value else {
@@ -383,10 +488,7 @@ final class SyncManager {
             } catch SyncService.Failure.needsSubscription {
                 paused = true
             } catch SyncService.Failure.signedOut {
-                stage = .off
-                UserDefaults.standard.set(false, forKey: Self.enabledKey)
-                SyncKeychain.delete(SyncKeychain.sessionAccount)
-                show("Sync signed out. Type your email to sign in again.", error: true)
+                signedOut()
             } catch SyncError.tooLarge {
                 ledger.drop(job.fileName)
             } catch {
@@ -399,33 +501,45 @@ final class SyncManager {
 
     /// Downloads meetings this Mac doesn't have (restore on a new Mac, and
     /// meetings recorded on another Mac). Never deletes or overwrites a
-    /// local file.
+    /// local file. The cursor only moves past items that were restored or
+    /// deliberately skipped; a network or disk failure stops the pass, and
+    /// the next one starts again at that item.
     private func pull() async {
         guard let token, let accountKey else { return }
         let dir = AppSupport.sessionsDir
+        defer { saveLedger() }
         do {
             while stage == .on {
                 let page = try await service.changes(since: ledger.cursor, token: token)
                 paused = !page.writable
-                let known = ledger.knownItemIDs
-                for change in page.items where !change.deleted && !known.contains(change.id) {
-                    guard let blob = try await service.getItem(itemID: change.id, token: token) else { continue }
-                    let restored = try? await Task.detached {
-                        try Self.restore(blob, itemID: change.id, accountKey: accountKey, into: dir)
-                    }.value
-                    if let restored {
-                        ledger.entries[restored.fileName] = .init(itemID: change.id, hash: restored.hash,
-                                                                  version: change.version)
+                for change in page.items {
+                    if !change.deleted, !ledger.knownItemIDs.contains(change.id) {
+                        do {
+                            // nil: deleted since the list was made.
+                            if let blob = try await service.getItem(itemID: change.id, token: token),
+                               let restored = try await Task.detached(operation: {
+                                   try Self.restore(blob, itemID: change.id, accountKey: accountKey, into: dir)
+                               }).value {
+                                ledger.recordRestored(fileName: restored.fileName, itemID: change.id,
+                                                      hash: restored.hash, version: change.version)
+                            }
+                        } catch is SyncError {
+                            // Can never open (damaged, or not sealed with this
+                            // key): skip it rather than block every later item.
+                        } catch is DecodingError {
+                        }
                     }
+                    ledger.cursor = max(ledger.cursor, change.seq)
                 }
-                ledger.cursor = page.cursor
+                ledger.cursor = max(ledger.cursor, page.cursor)
                 saveLedger()
                 if !page.more { break }
             }
         } catch SyncService.Failure.needsSubscription {
             paused = true
         } catch {
-            // Offline or a server hiccup: the next pass picks up from the cursor.
+            // Offline, a server hiccup or a full disk: the next pass picks up
+            // from the cursor, which stopped at this item.
         }
     }
 
@@ -452,10 +566,42 @@ final class SyncManager {
             participants: meta?.participants)
     }
 
-    nonisolated static func contentHashes(in dir: URL) -> [(String, String)] {
-        TranscriptSearch.sessionFiles(in: dir).compactMap { file in
-            payload(for: file).map { (file.lastPathComponent, $0.contentHash) }
+    struct ScanResult: Sendable {
+        var files: [SyncLedger.Scanned]
+        var missing: [String]
+    }
+
+    /// Every session file with its size+date signature; only files whose
+    /// signature changed are read and hashed.
+    /// `missing` lists tracked files checked to be gone from disk, so an
+    /// unreadable folder listing never deletes anything from the server.
+    nonisolated static func scanFiles(in dir: URL, known: [String: String],
+                                      tracked: Set<String>) -> ScanResult {
+        let files = TranscriptSearch.sessionFiles(in: dir).map { file -> SyncLedger.Scanned in
+            let name = file.lastPathComponent
+            let signature = signature(of: file)
+            guard known[name] != signature,
+                  let markdown = try? String(contentsOf: file, encoding: .utf8) else {
+                return .init(fileName: name, signature: signature, hash: nil)
+            }
+            let chat = try? String(contentsOf: file.deletingPathExtension().appendingPathExtension("chat.json"),
+                                   encoding: .utf8)
+            return .init(fileName: name, signature: signature,
+                         hash: SyncMeetingPayload.contentHash(markdown: markdown, chat: chat))
         }
+        let listed = Set(files.map(\.fileName))
+        let missing = tracked.subtracting(listed).filter {
+            !FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path)
+        }
+        return ScanResult(files: files, missing: missing.sorted())
+    }
+
+    nonisolated static func signature(of file: URL) -> String {
+        [file, file.deletingPathExtension().appendingPathExtension("chat.json")].map { url in
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return "-" }
+            let date = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            return "\(date):\((attributes[.size] as? NSNumber)?.intValue ?? 0)"
+        }.joined(separator: "|")
     }
 
     struct Sealed: Sendable { let blob: Data; let hash: String }
@@ -652,7 +798,7 @@ struct SyncSettingsSection: View {
                     Text("This Mac stops uploading and downloading. Meetings already synced stay in your account.")
                 }
                 statusLine
-                Text("Each meeting (notes, AI review, transcript) is encrypted on this Mac and uploaded when it ends; older meetings upload in the background. A cloud icon in the sidebar means a meeting is synced. Deleting a meeting here deletes it from Sync too.")
+                Text("Each meeting (notes, AI review, transcript) is encrypted on this Mac and uploaded when it ends; older meetings upload in the background. A cloud icon in the sidebar means a meeting is synced. Meetings you keep Private never sync, and making a synced meeting Private takes it out of Sync. Deleting a meeting here deletes it from Sync, not from your other Macs.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

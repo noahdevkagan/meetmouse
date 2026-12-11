@@ -137,7 +137,7 @@ entitlement (`test/accounts.test.mjs`, `test/billing.test.mjs`).
 The Worker stores ciphertext only. Each Mac seals an item with a key derived
 from the account key it keeps in Keychain; the server never sees that key or
 any plaintext, only sizes and dates. Blobs live in R2 (`SYNC_BUCKET`, bucket
-`meetmouse-sync`, key `sync/<account>/<app>/<item>`); metadata in D1
+`meetmouse-sync`, key `sync/<account>/<app>/<item>/<seq>`, one object per write); metadata in D1
 (`sync_items`, migration 0005). Create the bucket once before the first
 deploy: `wrangler r2 bucket create meetmouse-sync`. Without the binding the
 routes answer 503.

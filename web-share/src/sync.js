@@ -38,9 +38,16 @@ export function syncRoute(pathname) {
   return null;
 }
 
-export function objectKey(accountID, app, itemID) {
-  return `sync/${accountID}/${app}/${itemID}`;
+// One R2 object per write, named by the write's seq (unique per account),
+// so PUTs and DELETEs racing on one item can never leave a live D1 row
+// pointing at bytes another request removed or overwrote: D1 decides which
+// write is current (conditional on the version read), and a request only
+// removes the object of the write it replaced, or its own when it lost.
+export function objectKey(accountID, app, itemID, seq) {
+  return `sync/${accountID}/${app}/${itemID}/${seq}`;
 }
+
+const changed = result => Number(result?.meta?.changes ?? result?.changes ?? 0);
 
 async function access(env, accountID) {
   const subscription = await env.DB.prepare(
@@ -77,7 +84,7 @@ async function putItem(request, env, account, route, reply) {
   if (failure) return failure;
 
   const existing = await env.DB.prepare(
-    "SELECT version, size, deleted FROM sync_items WHERE account_id = ?1 AND app = ?2 AND item_id = ?3",
+    "SELECT version, size, deleted, seq FROM sync_items WHERE account_id = ?1 AND app = ?2 AND item_id = ?3",
   ).bind(account.accountID, route.app, route.itemID).first();
   const usage = await env.DB.prepare(
     "SELECT count(*) AS items, coalesce(sum(size), 0) AS bytes FROM sync_items WHERE account_id = ?1 AND deleted = 0",
@@ -90,46 +97,65 @@ async function putItem(request, env, account, route, reply) {
     return reply.error("This account has reached its sync storage limit.", 507);
   }
 
-  await env.SYNC_BUCKET.put(objectKey(account.accountID, route.app, route.itemID), bytes);
-  const time = now();
-  const seq = await nextSeq(env, account.accountID);
   const version = existing ? Number(existing.version) + 1 : 1;
-  await env.DB.prepare(
-    `INSERT INTO sync_items (account_id, app, item_id, version, size, updated_at, deleted, seq)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
-     ON CONFLICT (account_id, app, item_id) DO UPDATE SET
-       version = sync_items.version + 1, size = excluded.size,
-       updated_at = excluded.updated_at, deleted = 0, seq = excluded.seq`,
-  ).bind(account.accountID, route.app, route.itemID, version, bytes.byteLength, time, seq).run();
+  const seq = await nextSeq(env, account.accountID);
+  const key = objectKey(account.accountID, route.app, route.itemID, seq);
+  await env.SYNC_BUCKET.put(key, bytes);
+  const time = now();
+  const result = existing
+    ? await env.DB.prepare(
+      `UPDATE sync_items SET version = ?4, size = ?5, updated_at = ?6, deleted = 0, seq = ?7
+       WHERE account_id = ?1 AND app = ?2 AND item_id = ?3 AND version = ?8`,
+    ).bind(account.accountID, route.app, route.itemID, version, bytes.byteLength, time, seq,
+      Number(existing.version)).run()
+    : await env.DB.prepare(
+      `INSERT OR IGNORE INTO sync_items (account_id, app, item_id, version, size, updated_at, deleted, seq)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)`,
+    ).bind(account.accountID, route.app, route.itemID, version, bytes.byteLength, time, seq).run();
+  if (changed(result) !== 1) {
+    // Another device wrote or deleted this item in the meantime: nothing
+    // points at the bytes just stored.
+    await env.SYNC_BUCKET.delete(key);
+    return reply.error("This meeting changed on another device at the same moment. It will retry.", 409);
+  }
+  if (existing && !existing.deleted) {
+    await env.SYNC_BUCKET.delete(objectKey(account.accountID, route.app, route.itemID, Number(existing.seq)));
+  }
   return reply.json({ version, seq, size: bytes.byteLength }, existing ? 200 : 201);
 }
 
 async function getItem(env, account, route, reply) {
   const { read } = await access(env, account.accountID);
   if (!read) return reply.error("Sync isn't active on this account.", 402);
-  const row = await env.DB.prepare(
-    "SELECT version, deleted FROM sync_items WHERE account_id = ?1 AND app = ?2 AND item_id = ?3",
-  ).bind(account.accountID, route.app, route.itemID).first();
-  if (!row || row.deleted) return reply.error("Not found.", 404);
-  const object = await env.SYNC_BUCKET.get(objectKey(account.accountID, route.app, route.itemID));
-  if (!object) return reply.error("Not found.", 404);
-  return reply.bytes(await object.arrayBuffer(), { "X-Sync-Version": String(row.version) });
+  // Twice: a PUT landing between the row read and the object read removes
+  // the object the first read pointed at.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const row = await env.DB.prepare(
+      "SELECT version, deleted, seq FROM sync_items WHERE account_id = ?1 AND app = ?2 AND item_id = ?3",
+    ).bind(account.accountID, route.app, route.itemID).first();
+    if (!row || row.deleted) break;
+    const object = await env.SYNC_BUCKET.get(objectKey(account.accountID, route.app, route.itemID, Number(row.seq)));
+    if (object) return reply.bytes(await object.arrayBuffer(), { "X-Sync-Version": String(row.version) });
+  }
+  return reply.error("Not found.", 404);
 }
 
 async function deleteItem(env, account, route, reply) {
   const { read } = await access(env, account.accountID);
   if (!read) return reply.error("Sync isn't active on this account.", 402);
   const row = await env.DB.prepare(
-    "SELECT deleted FROM sync_items WHERE account_id = ?1 AND app = ?2 AND item_id = ?3",
+    "SELECT version, deleted, seq FROM sync_items WHERE account_id = ?1 AND app = ?2 AND item_id = ?3",
   ).bind(account.accountID, route.app, route.itemID).first();
-  if (!row) return reply.empty();
-  await env.SYNC_BUCKET.delete(objectKey(account.accountID, route.app, route.itemID));
-  if (row.deleted) return reply.empty();
+  if (!row || row.deleted) return reply.empty();
   const seq = await nextSeq(env, account.accountID);
-  await env.DB.prepare(
+  const result = await env.DB.prepare(
     `UPDATE sync_items SET deleted = 1, size = 0, version = version + 1, updated_at = ?4, seq = ?5
-     WHERE account_id = ?1 AND app = ?2 AND item_id = ?3`,
-  ).bind(account.accountID, route.app, route.itemID, now(), seq).run();
+     WHERE account_id = ?1 AND app = ?2 AND item_id = ?3 AND version = ?6`,
+  ).bind(account.accountID, route.app, route.itemID, now(), seq, Number(row.version)).run();
+  if (changed(result) !== 1) {
+    return reply.error("This meeting changed on another device at the same moment. It will retry.", 409);
+  }
+  await env.SYNC_BUCKET.delete(objectKey(account.accountID, route.app, route.itemID, Number(row.seq)));
   return reply.empty();
 }
 
@@ -198,7 +224,7 @@ async function putKey(request, env, account, reply) {
     `INSERT OR IGNORE INTO sync_key_envelopes (account_id, envelope, created_at, updated_at)
      VALUES (?1, ?2, ?3, ?3)`,
   ).bind(account.accountID, text, time).run();
-  if (Number(result?.meta?.changes ?? result?.changes ?? 0) !== 1) {
+  if (changed(result) !== 1) {
     return reply.error("This account already has a sync key. Enter its recovery key instead.", 409);
   }
   return reply.json({ created_at: time }, 201);

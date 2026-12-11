@@ -123,6 +123,59 @@ struct SyncTests {
         check(ledger.entries["a.md"] == nil && ledger.queue.isEmpty, "a delete forgets the file")
         ledger.enqueue("never-uploaded.md", .delete)
         check(ledger.queue.isEmpty, "deleting a file that was never uploaded sends nothing")
+        // Backoff survives the next scan queueing the same file again.
+        ledger.noteContent(fileName: "slow.md", hash: "s1")
+        ledger.fail("slow.md", now: now)
+        ledger.fail("slow.md", now: now)
+        ledger.noteContent(fileName: "slow.md", hash: "s1")
+        ledger.enqueue("slow.md", .upload)
+        check(ledger.queue.count == 1 && ledger.queue[0].attempts == 2
+                && ledger.queue[0].notBefore == now.addingTimeInterval(60),
+              "re-queueing a waiting job keeps its backoff")
+        ledger.drop("slow.md")
+
+        // Scans: changed files upload, private ones never do, gone ones come off.
+        var scanned = SyncLedger()
+        scanned.applyScan([.init(fileName: "m1.md", signature: "s1", hash: "h1"),
+                           .init(fileName: "secret.md", signature: "s2", hash: nil)],
+                          missing: [], isPrivate: { $0 == "secret.md" })
+        check(scanned.queue.map(\.fileName) == ["m1.md"], "a private meeting is never queued for upload")
+        check(scanned.signatures["m1.md"] == "s1", "a scanned file remembers its size and date")
+        scanned.completeUpload("m1.md", itemID: "ID-1", hash: "h1", version: 1)
+        scanned.completeUpload("m2.md", itemID: "ID-2", hash: "h2", version: 1)
+        scanned.applyScan([.init(fileName: "m1.md", signature: "s1", hash: nil),
+                           .init(fileName: "m2.md", signature: "s3", hash: nil)],
+                          missing: [], isPrivate: { $0 == "m2.md" })
+        check(scanned.queue.map(\.fileName) == ["m2.md"] && scanned.queue[0].operation == .delete,
+              "a synced meeting made private is deleted from the server")
+        scanned.completeDelete("m2.md")
+        scanned.applyScan([], missing: ["m1.md", "never.md"], isPrivate: { _ in false })
+        check(scanned.queue.map(\.fileName) == ["m1.md"] && scanned.queue[0].operation == .delete
+                && scanned.signatures["m1.md"] == nil,
+              "a meeting deleted from this Mac (even while Sync was off) is deleted from the server")
+
+        // Restore: a remote copy of a meeting this Mac uploaded under another
+        // item doesn't take over the local link.
+        var restoring = SyncLedger()
+        restoring.completeUpload("local.md", itemID: "MINE", hash: "h", version: 1)
+        restoring.signatures["local.md"] = "sig"
+        restoring.recordRestored(fileName: "local.md", itemID: "THEIRS", hash: "h9", version: 3)
+        check(restoring.entries["local.md"]?.itemID == "MINE" && restoring.knownItemIDs == ["MINE", "THEIRS"],
+              "a duplicate remote item is remembered, not linked")
+        restoring.recordRestored(fileName: "new.md", itemID: "NEW", hash: "h1", version: 1)
+        check(restoring.entries["new.md"]?.itemID == "NEW" && restoring.signatures["new.md"] == nil,
+              "a restored meeting is linked and hashed again on the next scan")
+
+        // An older ledger without the newer fields still loads.
+        let legacy = try JSONDecoder().decode(SyncLedger.self, from: Data(#"{"entries":{},"queue":[],"cursor":7}"#.utf8))
+        check(legacy.cursor == 7 && legacy.knownRemote.isEmpty, "a ledger without newer fields loads")
+
+        // Envelope fingerprint ties the Keychain key to the server's envelope.
+        let other = try SyncCrypto.makeEnvelope(accountKey: accountKey, recoveryKey: recovery)
+        check(SyncCrypto.envelopeFingerprint(envelope) == SyncCrypto.envelopeFingerprint(envelope)
+                && SyncCrypto.envelopeFingerprint(envelope) != SyncCrypto.envelopeFingerprint(other),
+              "a new envelope (Start over) has a different fingerprint")
+
         let roundTrip = try JSONDecoder().decode(SyncLedger.self, from: JSONEncoder().encode(ledger))
         check(roundTrip == ledger, "ledger round trips on disk")
 

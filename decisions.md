@@ -2804,6 +2804,26 @@ no SwiftUI environment.
   notes generated later and edits. The queue backs off 30 s doubling to 6 h and never gives
   up.
 - **Restore never overwrites or deletes local files.** Last write wins on the server; local
-  data is the user's and stays put. Remote tombstones are ignored on other Macs.
+  data is the user's and stays put. Remote tombstones are ignored on other Macs: deleting a
+  meeting on one Mac removes it from the server, not from other Macs' disks. Confirmed after
+  review (Dec 11, decided for Noah, two-way): a sync bug or a mistaken delete can never wipe
+  meetings off a second Mac.
+- **Private-switch meetings don't sync** (review follow-up, Dec 11, decided for Noah,
+  two-way; reverses "Private meetings DO sync"). A meeting the team Private switch or Keep
+  private marked (`TeamSpace.isPrivate`) is never uploaded or backfilled, and one made private
+  after it synced is deleted from the server on the next scan. "Private" should mean it stays
+  on this Mac; Settings → Sync says so.
+- **The Keychain key carries the fingerprint of its envelope** (`syncKeyFingerprint`). On
+  setup and before every sync pass the Mac compares it with the server's envelope; a mismatch
+  (Start over on another Mac, or another account) drops the key and ledger and asks for the
+  recovery key, instead of sealing meetings nobody else can open. One extra GET per pass.
+- **The unconfirmed recovery key stays in Keychain until "I saved it"**, so quitting before
+  Done shows the same key again rather than turning Sync on with a key nobody wrote down. Same
+  device-only protection as the account key it unwraps, so nothing is weakened.
+- **R2 objects are one per write, keyed by the write's seq**, and D1 writes are conditional on
+  the version read (409 on a lost race, the app retries). A PUT and a DELETE racing can no
+  longer leave a live row with no bytes, and no two writes share an object.
+- **Scans skip files whose .md and chat size+date are unchanged** (stored in the ledger);
+  only changed files are read and hashed every 5 minutes.
 - **Sync Keychain items are AfterFirstUnlockThisDeviceOnly**, so uploads continue while the
   screen is locked; never synchronizable.

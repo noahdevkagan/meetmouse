@@ -100,7 +100,7 @@ test("put, get, replace, list changes and delete", async t => {
 
   // Stored as the exact bytes, under the account's prefix.
   assert.deepEqual([...env.SYNC_BUCKET.objects.keys()].sort(),
-    [`sync/${accountID}/meetmouse/${ITEM}`, `sync/${accountID}/meetmouse/${OTHER}`]);
+    [`sync/${accountID}/meetmouse/${ITEM}/1`, `sync/${accountID}/meetmouse/${OTHER}/2`]);
   const got = await req(`/api/sync/items/meetmouse/${ITEM}`, { session });
   assert.equal(got.status, 200);
   assert.equal(got.headers.get("content-type"), "application/octet-stream");
@@ -110,6 +110,9 @@ test("put, get, replace, list changes and delete", async t => {
   const replaced = await req(`/api/sync/items/meetmouse/${ITEM}`, { method: "PUT", body: sealed(9), session });
   assert.equal(replaced.status, 200);
   assert.deepEqual(await replaced.json(), { version: 2, seq: 3, size: 64 });
+  // The replaced write's object is gone; the new one is under its own seq.
+  assert.equal(env.SYNC_BUCKET.objects.has(`sync/${accountID}/meetmouse/${ITEM}/1`), false);
+  assert.equal(env.SYNC_BUCKET.objects.has(`sync/${accountID}/meetmouse/${ITEM}/3`), true);
 
   let changes = await (await req("/api/sync/changes?app=meetmouse&since=0", { session })).json();
   assert.deepEqual(changes.items.map(item => [item.id, item.version, item.deleted]), [[OTHER, 1, false], [ITEM, 2, false]]);
@@ -124,7 +127,7 @@ test("put, get, replace, list changes and delete", async t => {
   assert.equal(page.cursor, 2);
 
   assert.equal((await req(`/api/sync/items/meetmouse/${ITEM}`, { method: "DELETE", session })).status, 204);
-  assert.equal(env.SYNC_BUCKET.objects.has(`sync/${accountID}/meetmouse/${ITEM}`), false);
+  assert.equal([...env.SYNC_BUCKET.objects.keys()].some(key => key.includes(ITEM)), false);
   assert.equal((await req(`/api/sync/items/meetmouse/${ITEM}`, { session })).status, 404);
   changes = await (await req("/api/sync/changes?app=meetmouse&since=3", { session })).json();
   assert.deepEqual(changes.items.map(item => [item.id, item.deleted, item.size]), [[ITEM, true, 0]]);
@@ -139,6 +142,51 @@ test("put, get, replace, list changes and delete", async t => {
   // Nothing readable is stored in D1.
   const row = db.prepare("SELECT * FROM sync_items WHERE item_id = ?").get(OTHER);
   assert.deepEqual(Object.keys(row).sort(), ["account_id", "app", "deleted", "item_id", "seq", "size", "updated_at", "version"]);
+});
+
+test("a PUT and a DELETE racing on one item never leave a live row without bytes", async t => {
+  const { req, signIn, subscribe, env, db } = fixture(t);
+  const { session, accountID } = await signIn();
+  subscribe(accountID);
+  await req(`/api/sync/items/meetmouse/${ITEM}`, { method: "PUT", body: sealed(1), session });
+
+  // A DELETE lands after the PUT has read the row and stored its bytes,
+  // before it writes D1: the PUT loses with 409 and cleans up after itself.
+  const put = env.SYNC_BUCKET.put.bind(env.SYNC_BUCKET);
+  let raced = false;
+  env.SYNC_BUCKET.put = async (key, bytes) => {
+    const stored = await put(key, bytes);
+    if (!raced) {
+      raced = true;
+      assert.equal((await req(`/api/sync/items/meetmouse/${ITEM}`, { method: "DELETE", session })).status, 204);
+    }
+    return stored;
+  };
+  const late = await req(`/api/sync/items/meetmouse/${ITEM}`, { method: "PUT", body: sealed(2), session });
+  assert.equal(late.status, 409);
+  assert.equal(db.prepare("SELECT deleted FROM sync_items WHERE item_id = ?").get(ITEM).deleted, 1);
+  assert.equal(env.SYNC_BUCKET.objects.size, 0);
+
+  // The retry resurrects it, readable.
+  const retry = await req(`/api/sync/items/meetmouse/${ITEM}`, { method: "PUT", body: sealed(3), session });
+  assert.equal(retry.status, 200);
+  const got = await req(`/api/sync/items/meetmouse/${ITEM}`, { session });
+  assert.deepEqual(new Uint8Array(await got.arrayBuffer()), sealed(3));
+
+  // Two PUTs racing: the second to reach D1 loses, and the winner's bytes stay.
+  raced = false;
+  env.SYNC_BUCKET.put = async (key, bytes) => {
+    const stored = await put(key, bytes);
+    if (!raced) {
+      raced = true;
+      assert.equal((await req(`/api/sync/items/meetmouse/${ITEM}`, { method: "PUT", body: sealed(4), session })).status, 200);
+    }
+    return stored;
+  };
+  assert.equal((await req(`/api/sync/items/meetmouse/${ITEM}`, { method: "PUT", body: sealed(5), session })).status, 409);
+  const after = await req(`/api/sync/items/meetmouse/${ITEM}`, { session });
+  assert.deepEqual(new Uint8Array(await after.arrayBuffer()), sealed(4));
+  assert.equal(env.SYNC_BUCKET.objects.size, 1);
 });
 
 test("accounts can't see each other's items", async t => {
