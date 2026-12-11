@@ -54,13 +54,21 @@ function fixture(t, extra = {}) {
   globalThis.fetch = async (input, init = {}) => {
     const url = String(input);
     assert.ok(url.startsWith("https://api.stripe.com/v1/"), `unexpected fetch ${url}`);
-    const path = url.slice("https://api.stripe.com/v1".length);
-    const params = Object.fromEntries(new URLSearchParams(init.body ?? ""));
-    stripeCalls.push({ method: init.method, path, params, auth: init.headers.Authorization });
+    const [path, query = ""] = url.slice("https://api.stripe.com/v1".length).split("?");
+    const params = Object.fromEntries(new URLSearchParams(init.body ?? query));
+    stripeCalls.push({ method: init.method, path, params, auth: init.headers.Authorization,
+      idempotencyKey: init.headers["Idempotency-Key"] });
     let body;
     if (path === "/checkout/sessions") body = { id: "cs_test_1", url: "https://checkout.stripe.com/c/pay/cs_test_1" };
     else if (path === "/billing_portal/sessions") body = { id: "bps_test_1", url: "https://billing.stripe.com/p/session/test_1" };
-    else if (stripeObjects[path]) body = stripeObjects[path];
+    else if (path === "/subscriptions" && init.method === "GET") {
+      body = { object: "list", data: Object.entries(stripeObjects)
+        .filter(([key, value]) => key.startsWith("/subscriptions/") && value.customer === params.customer)
+        .map(([, value]) => value) };
+    } else if (init.method === "DELETE" && stripeObjects[path]) {
+      stripeObjects[path] = { ...stripeObjects[path], status: "canceled" };
+      body = stripeObjects[path];
+    } else if (stripeObjects[path]) body = stripeObjects[path];
     else return new Response(JSON.stringify({ error: { code: "resource_missing" } }), { status: 404 });
     return new Response(JSON.stringify(body), { status: 200 });
   };
@@ -82,7 +90,12 @@ function fixture(t, extra = {}) {
     const { id } = db.prepare("SELECT id FROM accounts WHERE email = ?").get(email);
     return { session, accountID: id };
   };
-  const deliver = (evt, { signature, raw } = {}) => {
+  // Subscription events are applied from a re-fetch, so by default Stripe's
+  // current state is what the event says. `stale: true` leaves it alone
+  // (an old event arriving after Stripe has moved on).
+  const deliver = (evt, { signature, raw, stale = false } = {}) => {
+    const object = evt?.data?.object;
+    if (!stale && object?.object === "subscription") stripeObjects[`/subscriptions/${object.id}`] = object;
     const payload = raw ?? JSON.stringify(evt);
     return req("/api/stripe/webhook", {
       method: "POST", body: payload, headers: { "Stripe-Signature": signature ?? sign(payload) },
@@ -155,8 +168,13 @@ test("checkout: 14-day trial, card required, account linked; then the webhook en
   const again = await deliver(completed);
   assert.equal((await again.json()).duplicate, true);
 
-  // Already subscribed: no second checkout.
-  assert.equal((await req("/api/billing/checkout", { method: "POST", session, body: { plan: "monthly" } })).status, 409);
+  // Already subscribed: no second checkout; the reply is the Portal instead.
+  const second = await req("/api/billing/checkout", { method: "POST", session, body: { plan: "monthly" } });
+  assert.equal(second.status, 409);
+  const secondBody = await second.json();
+  assert.equal(secondBody.portal, true);
+  assert.equal(secondBody.url, "https://billing.stripe.com/p/session/test_1");
+  assert.equal(stripeCalls.filter(call => call.path === "/checkout/sessions").length, 1);
 
   // Portal uses the stored customer.
   const portal = await req("/api/billing/portal", { method: "POST", session });
@@ -165,7 +183,7 @@ test("checkout: 14-day trial, card required, account linked; then the webhook en
 });
 
 test("subscription updates, payment failure grace, cancel, and out-of-order events", async t => {
-  const { signIn, deliver, me, db } = fixture(t);
+  const { signIn, deliver, me, db, stripeObjects } = fixture(t);
   const { session, accountID } = await signIn();
   const base = Math.floor(Date.now() / 1000);
 
@@ -176,12 +194,14 @@ test("subscription updates, payment failure grace, cancel, and out-of-order even
   assert.equal(active.entitled, true);
   assert.equal(active.plan, "monthly");
 
-  // An older event arriving late doesn't roll the state back.
-  const stale = await deliver(event("customer.subscription.updated", subscription(accountID, { status: "trialing" }), base - 90));
-  assert.equal((await stale.json()).result, "stale");
+  // An older event arriving late doesn't roll the state back: what's applied
+  // is Stripe's current state, not the old payload.
+  await deliver(event("customer.subscription.updated", subscription(accountID, { status: "trialing" }), base - 90),
+    { stale: true });
   assert.equal((await me(session)).status, "active");
 
   // Card fails: past_due, still entitled during grace.
+  stripeObjects["/subscriptions/sub_test_1"] = subscription(accountID, { status: "past_due" });
   await deliver(event("invoice.payment_failed", {
     id: "in_test_1", object: "invoice", customer: "cus_test_1",
     parent: { subscription_details: { subscription: "sub_test_1" } },
@@ -272,4 +292,88 @@ test("billing fails closed: no keys, live keys, no session", async t => {
   assert.equal((await live.req("/api/billing/portal", { method: "POST" })).status, 401);
   const noWebhookSecret = fixture(t, { STRIPE_WEBHOOK_SECRET: undefined });
   assert.equal((await noWebhookSecret.deliver(event("x", {}))).status, 503);
+});
+
+test("same-second and out-of-order events: each re-fetches Stripe, so the last word is Stripe's", async t => {
+  const { signIn, deliver, me, stripeObjects, stripeCalls } = fixture(t);
+  const { session, accountID } = await signIn();
+  const second = Math.floor(Date.now() / 1000);
+  await deliver(event("customer.subscription.created", subscription(accountID, { status: "trialing" }), second));
+  // Stripe has since moved to active; two events share the same second and
+  // the one carrying the older payload arrives last.
+  stripeObjects["/subscriptions/sub_test_1"] = subscription(accountID, { status: "active" });
+  await deliver(event("customer.subscription.updated", subscription(accountID, { status: "active" }), second), { stale: true });
+  await deliver(event("customer.subscription.updated", subscription(accountID, { status: "trialing" }), second), { stale: true });
+  assert.equal((await me(session)).status, "active");
+  assert.ok(stripeCalls.filter(call => call.method === "GET" && call.path === "/subscriptions/sub_test_1").length >= 3);
+});
+
+test("invoice.payment_failed arriving after a newer recovery doesn't put the account back in past_due", async t => {
+  const { signIn, deliver, me, stripeObjects } = fixture(t);
+  const { session, accountID } = await signIn();
+  const base = Math.floor(Date.now() / 1000);
+  await deliver(event("customer.subscription.updated", subscription(accountID, { status: "active" }), base - 10));
+  // The failure is from earlier; the card was fixed and Stripe says active.
+  await deliver(event("invoice.payment_failed", {
+    id: "in_test_late", object: "invoice", customer: "cus_test_1", subscription: "sub_test_1",
+  }, base - 60));
+  const state = await me(session);
+  assert.equal(state.status, "active");
+  assert.equal(state.entitled, true);
+  assert.equal(stripeObjects["/subscriptions/sub_test_1"].status, "active");
+});
+
+test("double subscriptions: checkout refused while any billable sub exists, idempotent per account, duplicates canceled", async t => {
+  const { req, signIn, deliver, me, stripeObjects, stripeCalls, db } = fixture(t);
+  const { session, accountID } = await signIn();
+
+  // Double click: both requests carry the same Stripe idempotency key.
+  await req("/api/billing/checkout", { method: "POST", session, body: { plan: "monthly" } });
+  await req("/api/billing/checkout", { method: "POST", session, body: { plan: "monthly" } });
+  const keys = stripeCalls.filter(call => call.path === "/checkout/sessions").map(call => call.idempotencyKey);
+  assert.equal(keys.length, 2);
+  assert.ok(keys[0]?.includes(accountID));
+  assert.equal(keys[0], keys[1]);
+
+  // A past_due or incomplete subscription also blocks a new Checkout.
+  for (const status of ["past_due", "incomplete"]) {
+    db.prepare(`INSERT INTO subscriptions (account_id, stripe_customer_id, stripe_subscription_id, status, past_due_since, updated_at)
+      VALUES (?1, 'cus_test_1', 'sub_test_old', ?2, ?3, 0)
+      ON CONFLICT (account_id) DO UPDATE SET status = excluded.status, past_due_since = excluded.past_due_since`)
+      .run(accountID, status, Math.floor(Date.now() / 1000) - 30 * DAY);
+    const blocked = await req("/api/billing/checkout", { method: "POST", session, body: { plan: "annual" } });
+    assert.equal(blocked.status, 409, status);
+    assert.equal((await blocked.json()).portal, true);
+  }
+
+  // Two Checkouts completed anyway (e.g. opened before either finished):
+  // the one just completed is kept and the other live one is canceled.
+  stripeObjects["/subscriptions/sub_test_old"] = subscription(accountID, { id: "sub_test_old", status: "active" });
+  stripeObjects["/subscriptions/sub_test_new"] = subscription(accountID, { id: "sub_test_new", status: "trialing" });
+  const reply = await deliver(event("checkout.session.completed", {
+    id: "cs_test_2", object: "checkout.session", mode: "subscription",
+    client_reference_id: accountID, customer: "cus_test_1", subscription: "sub_test_new",
+  }));
+  assert.equal((await reply.json()).result, "applied");
+  assert.equal(stripeObjects["/subscriptions/sub_test_old"].status, "canceled");
+  assert.equal(stripeObjects["/subscriptions/sub_test_new"].status, "trialing");
+  const state = await me(session);
+  assert.equal(state.entitled, true);
+  assert.equal(db.prepare("SELECT stripe_subscription_id FROM subscriptions").get().stripe_subscription_id, "sub_test_new");
+  // The old one's cancellation webhook is ignored: the new one is live.
+  const late = await deliver(event("customer.subscription.deleted", stripeObjects["/subscriptions/sub_test_old"]));
+  assert.equal((await late.json()).result, "superseded");
+});
+
+test("checkout body must be a JSON object (null, arrays and junk are 400)", async t => {
+  const { req, signIn, stripeCalls } = fixture(t);
+  const { session } = await signIn();
+  for (const body of ["null", "[]", "{", '"monthly"']) {
+    const reply = await req("/api/billing/checkout", { method: "POST", session, body });
+    assert.equal(reply.status, 400, body);
+    assert.equal((await reply.json()).error, "Invalid JSON.");
+  }
+  assert.equal(stripeCalls.length, 0);
+  // An empty body still means the default (monthly) plan.
+  assert.equal((await req("/api/billing/checkout", { method: "POST", session, body: "" })).status, 200);
 });

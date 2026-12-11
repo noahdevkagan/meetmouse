@@ -1,26 +1,34 @@
 // Sign-in email. Nothing in this repo or the Rhino site sent email before
 // Sync, so all sending goes through sendEmail() and the provider is chosen
 // by EMAIL_PROVIDER:
-//   "resend" – POST https://api.resend.com/emails with RESEND_API_KEY,
-//              from EMAIL_FROM (a verified sender, e.g. "MeetMouse <hi@meetmouse.com>").
+//   "sendfox" (default) – SendFox transactional API:
+//              POST https://api.sendfox.com/transactional/emails
+//              Authorization: Bearer SENDFOX_API_KEY (a token with the
+//              transactional:send scope), from EMAIL_FROM on a domain verified
+//              in SendFox. Idempotency-Key = the login token id, so a retried
+//              request never sends a second email.
 //   "test"   – keeps messages on env.SENT_EMAILS (tests and local dev only).
-// Anything else (including unset) fails closed: sign-in returns 503.
+// Missing key or sender fails closed: sign-in returns 503.
+
+export const SENDFOX_TRANSACTIONAL_URL = "https://api.sendfox.com/transactional/emails";
 
 export class EmailNotConfigured extends Error {}
 
-export async function sendEmail(env, message) {
-  const provider = env.EMAIL_PROVIDER ?? "";
+export async function sendEmail(env, message, { idempotencyKey } = {}) {
+  const provider = env.EMAIL_PROVIDER || "sendfox";
   if (provider === "test") {
     env.SENT_EMAILS ??= [];
-    env.SENT_EMAILS.push(message);
-    return;
+    env.SENT_EMAILS.push({ ...message, idempotencyKey });
+    return { id: `tm_test_${env.SENT_EMAILS.length}` };
   }
-  if (provider === "resend" && env.RESEND_API_KEY && env.EMAIL_FROM) {
-    const reply = await fetch("https://api.resend.com/emails", {
+  if (provider === "sendfox" && env.SENDFOX_API_KEY && env.EMAIL_FROM) {
+    const reply = await fetch(SENDFOX_TRANSACTIONAL_URL, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${env.RESEND_API_KEY}`,
+        Authorization: `Bearer ${env.SENDFOX_API_KEY}`,
         "Content-Type": "application/json",
+        Accept: "application/json",
+        ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
       },
       body: JSON.stringify({
         from: env.EMAIL_FROM,
@@ -28,12 +36,14 @@ export async function sendEmail(env, message) {
         subject: message.subject,
         text: message.text,
         html: message.html,
+        tag: "sync-sign-in",
       }),
     });
-    if (!reply.ok) throw new Error(`Email provider returned ${reply.status}`);
-    return;
+    if (!reply.ok) throw new Error(`SendFox returned ${reply.status}`);
+    const body = await reply.json().catch(() => ({}));
+    return { id: body?.id ?? null };
   }
-  throw new EmailNotConfigured("EMAIL_PROVIDER is not configured");
+  throw new EmailNotConfigured("Email sending is not configured");
 }
 
 function escapeHTML(value) {

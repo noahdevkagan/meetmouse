@@ -1,6 +1,8 @@
 name = "meetingcoach-shares"
 main = "src/index.js"
 compatibility_date = "2026-09-15"
+# Deploys don't wipe vars set in the dashboard (e.g. Stripe price IDs).
+keep_vars = true
 # Production is reachable only through the narrow routes below.
 workers_dev = false
 
@@ -38,17 +40,18 @@ namespace_id = "684231508"
   period = 60
 
 # Mouse+Rhino Sync. Secrets (wrangler secret put): STRIPE_SECRET_KEY,
-# STRIPE_WEBHOOK_SECRET, RESEND_API_KEY. Everything fails closed (503)
-# until they are set. Live Stripe keys also need STRIPE_LIVE = "true".
+# STRIPE_WEBHOOK_SECRET, SENDFOX_API_KEY (transactional:send scope), and
+# FOUNDER_EMAILS (stopgap list until founder proof exists; a secret because
+# this repo is public). Everything fails closed (503) until they are set.
+# Live Stripe keys also need STRIPE_LIVE = "true".
 [vars]
 PUBLIC_BASE_URL = "https://meetmouse.com"
-EMAIL_PROVIDER = "resend"
+EMAIL_PROVIDER = "sendfox"
 EMAIL_FROM = "MeetMouse <signin@meetmouse.com>"
 SYNC_GRACE_DAYS = "3"
 # STRIPE_PRICE_MONTHLY = "price_..."      # $5/month recurring price
 # STRIPE_PRICE_ANNUAL = "price_..."       # $48/year recurring price
 # STRIPE_FOUNDER_PROMO_ID = "promo_..."   # promotion code for the $3/mo founders' price
-# FOUNDER_EMAILS = ""                     # stopgap list until founder proof exists
 
 [[rules]]
 type = "Text"

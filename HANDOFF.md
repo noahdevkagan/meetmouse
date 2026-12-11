@@ -5,6 +5,42 @@ Auto-injected into every Claude session in this repo (SessionStart hook in
 Keep it short: current state, outstanding work, and the prompt to start from.
 The durable "why" behind choices goes in `decisions.md`, not here.
 
+## Current state (2026-12-11): Mouse+Rhino Sync PR 1, accounts + billing (branch sync-accounts, draft PR #95)
+
+Spec: https://claude.ai/artifact/VE1xvACFPrXFNuRhxDUY9U. Server only, in `web-share/`. Not deployed.
+
+- `migrations/0004_accounts.sql`, `src/accounts.js` (email code + link sign-in, PKCE app
+  grant, sessions, devices, `/api/me`), `src/billing.js` (Checkout, Portal, webhook),
+  `src/entitlement.js`, `src/email.js` (SendFox transactional behind `sendEmail`).
+- Review fixes (Dec 11): no double subscriptions (Checkout refused → Portal while a sub is
+  active/trialing/past_due/incomplete, per-account idempotency key, completed Checkout cancels
+  other live subs); every subscription/invoice event re-fetches the sub from Stripe; link page
+  CSP form-action allows meetmouse:/rhino:/app (checked in Chromium, `test/e2e-signin.mjs`);
+  login-CSRF Origin/Referer check on POST /auth/link (+ `Referrer-Policy: same-origin` on
+  account pages, without which Chrome sends `Origin: null`); any live code works and the send
+  cap is per IP+address (5/h) plus 30/h per address; FOUNDER_EMAILS is a secret, `keep_vars`.
+- Tests: `npm test` (accounts, billing); API reference in `web-share/README.md` → "Sync accounts".
+
+Before it can go live (Noah):
+1. Stripe (test mode first): product "Mouse+Rhino Sync", prices $5/mo and $48/yr →
+   `STRIPE_PRICE_MONTHLY`/`STRIPE_PRICE_ANNUAL`; promotion code for $3/mo founders →
+   `STRIPE_FOUNDER_PROMO_ID`; webhook `https://meetmouse.com/api/stripe/webhook` with
+   checkout.session.completed, customer.subscription.created/updated/deleted,
+   invoice.payment_failed → `STRIPE_WEBHOOK_SECRET`; Billing Portal configured.
+2. `wrangler secret put STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET / SENDFOX_API_KEY`
+   (+ `FOUNDER_EMAILS` if used).
+3. SendFox: verify meetmouse.com as a sending domain (EMAIL_FROM = signin@meetmouse.com);
+   until then SendFox only delivers to the account owner (sandbox).
+4. Going live: `STRIPE_LIVE = "true"` plus live key/prices.
+
+The tag Release workflow deploys web-share and applies migrations, so merging then releasing
+ships this; routes answer 503 until the config above exists.
+
+Next PRs: PR 2 (MeetMouse Sync tab): POST /api/auth/start with app=meetmouse,
+returnUrl=meetmouse://auth, challenge; take the code or handle meetmouse://auth?grant= →
+/api/auth/exchange; session in Keychain; checkout opens the returned URL (a 409 carries the
+Portal URL), then poll /api/me. Founder proof (TODO in `billing.js` `founderEligible`).
+
 ## Current state (2026-12-03): team license customer can't create a team (branch claude/wonderful-edison-jonq2v)
 
 The first team customer bought on 2026-11-26, found his code on /team-thanks, and still reports

@@ -6,6 +6,8 @@ import { normalizeEmail, validReturnURL } from "../src/accounts.js";
 import { entitlement } from "../src/entitlement.js";
 
 const worker = await loadWorker();
+// What the browser sends when the link page's own form is submitted.
+const FORM = { "Content-Type": "application/x-www-form-urlencoded", Origin: "https://meetmouse.com" };
 const b64u = buffer => Buffer.from(buffer).toString("base64url");
 
 function fixture(t, extra = {}) {
@@ -134,7 +136,7 @@ test("the link page needs a click (POST) and gives the browser a session cookie"
   assert.match(await getPage.text(), /method="post"/);
   // Prefetching the GET (mail scanners) did not use the token.
   const post = await req("/auth/link", {
-    method: "POST", body: `t=${token}`, headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    method: "POST", body: `t=${token}`, headers: FORM,
   });
   assert.equal(post.status, 200);
   const cookie = post.headers.get("set-cookie");
@@ -143,7 +145,7 @@ test("the link page needs a click (POST) and gives the browser a session cookie"
   const me = await req("/api/me", { headers: { Cookie: `mm_session=${session}` } });
   assert.equal((await me.json()).email, "pat@example.com");
   const reuse = await req("/auth/link", {
-    method: "POST", body: `t=${token}`, headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    method: "POST", body: `t=${token}`, headers: FORM,
   });
   assert.equal(reuse.status, 410);
 });
@@ -159,7 +161,7 @@ test("app links redirect to meetmouse:// with a grant that needs the PKCE verifi
     method: "POST", body: { email: "pat@example.com", app: "meetmouse", returnUrl: "meetmouse://auth", challenge },
   });
   const post = await req("/auth/link", {
-    method: "POST", body: `t=${tokenFrom(lastEmail())}`, headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    method: "POST", body: `t=${tokenFrom(lastEmail())}`, headers: FORM,
   });
   assert.equal(post.status, 303);
   const location = post.headers.get("location");
@@ -218,4 +220,105 @@ test("entitlement: active and trialing yes, past_due only within grace, canceled
   // A missed renewal webhook doesn't keep access forever.
   assert.equal(entitlement(sub("active", { current_period_end: time - 4 * day }), time).entitled, false);
   assert.equal(entitlement(sub("active", { current_period_end: time - 1 * day }), time).entitled, true);
+});
+
+test("login CSRF: the link POST must come from our own page", async t => {
+  const { req, lastEmail, tokenFrom, db } = fixture(t);
+  await req("/api/auth/start", { method: "POST", body: { email: "attacker@example.com", app: "web" } });
+  const token = tokenFrom(lastEmail());
+  const form = { "Content-Type": "application/x-www-form-urlencoded" };
+  for (const headers of [
+    { ...form, Origin: "https://evil.example" },
+    { ...form, Origin: "null" },
+    { ...form, Referer: "https://evil.example/page" },
+    { ...form, Referer: "https://meetmouse.com.evil.example/" },
+    form,
+  ]) {
+    const reply = await req("/auth/link", { method: "POST", body: `t=${token}`, headers });
+    assert.equal(reply.status, 403, JSON.stringify(headers));
+    assert.equal(reply.headers.get("set-cookie"), null);
+  }
+  // Nothing was used up; the real page (Referer only, as some browsers send) still works.
+  assert.equal(db.prepare("SELECT used_at FROM login_tokens").get().used_at, null);
+  const ok = await req("/auth/link", {
+    method: "POST", body: `t=${token}`, headers: { ...form, Referer: `https://meetmouse.com/auth/link?t=${token}` },
+  });
+  assert.equal(ok.status, 200);
+});
+
+test("lockout: someone else asking for codes can't stop the real person signing in", async t => {
+  const { req, env, lastEmail, codeFrom } = fixture(t);
+  const start = ip => req("/api/auth/start", {
+    method: "POST", body: { email: "pat@example.com", app: "meetmouse" }, headers: { "CF-Connecting-IP": ip },
+  });
+  assert.equal((await start("192.0.2.10")).status, 202);
+  const patsCode = codeFrom(lastEmail());
+  // An attacker from another address floods the inbox until their own cap.
+  for (let index = 0; index < 5; index += 1) assert.equal((await start("198.51.100.7")).status, 202);
+  assert.equal((await start("198.51.100.7")).status, 429);
+  // Pat can still ask for a code, and the first code (not the newest) works.
+  assert.equal((await start("192.0.2.10")).status, 202);
+  const verify = await req("/api/auth/verify", {
+    method: "POST", body: { email: "pat@example.com", code: patsCode, device: { app: "meetmouse", name: "Mac" } },
+  });
+  assert.equal(verify.status, 200);
+  assert.equal(env.SENT_EMAILS.length, 7);
+});
+
+test("guesses count against every live code for the address", async t => {
+  const { req, lastEmail, codeFrom, db } = fixture(t);
+  await req("/api/auth/start", { method: "POST", body: { email: "pat@example.com" } });
+  await req("/api/auth/start", { method: "POST", body: { email: "pat@example.com" } });
+  const real = codeFrom(lastEmail());
+  const wrong = real === "000000" ? "111111" : "000000";
+  for (let index = 0; index < 5; index += 1) {
+    assert.equal((await req("/api/auth/verify", { method: "POST", body: { email: "pat@example.com", code: wrong } })).status, 401);
+  }
+  assert.deepEqual(db.prepare("SELECT attempts FROM login_tokens").all().map(row => row.attempts), [5, 5]);
+  assert.equal((await req("/api/auth/verify", { method: "POST", body: { email: "pat@example.com", code: real } })).status, 401);
+});
+
+test("sign-in email goes through SendFox transactional, idempotent on the login token id", async t => {
+  const { req, db } = fixture(t, {
+    EMAIL_PROVIDER: undefined, SENDFOX_API_KEY: "sf_test_fixture", EMAIL_FROM: "MeetMouse <signin@example.com>",
+  });
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  let status = 200;
+  globalThis.fetch = async (input, init) => {
+    calls.push({ url: String(input), init });
+    return new Response(JSON.stringify({ id: "tm_test_1", status: "queued" }), { status });
+  };
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  assert.equal((await req("/api/auth/start", { method: "POST", body: { email: "pat@example.com", app: "rhino" } })).status, 202);
+  assert.equal(calls.length, 1);
+  const { url, init } = calls[0];
+  assert.equal(url, "https://api.sendfox.com/transactional/emails");
+  assert.equal(init.method, "POST");
+  assert.equal(init.headers.Authorization, "Bearer sf_test_fixture");
+  assert.equal(init.headers["Idempotency-Key"], db.prepare("SELECT id FROM login_tokens").get().id);
+  const body = JSON.parse(init.body);
+  assert.equal(body.from, "MeetMouse <signin@example.com>");
+  assert.deepEqual(body.to, ["pat@example.com"]);
+  assert.match(body.subject, /^\d{6} is your Rhino sign-in code$/);
+  assert.match(body.text, /\/auth\/link\?t=/);
+  assert.match(body.html, /sign in with this link/);
+
+  // SendFox refuses: no token is left behind and the app hears 502.
+  status = 422;
+  assert.equal((await req("/api/auth/start", { method: "POST", body: { email: "sam@example.com" } })).status, 502);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM login_tokens WHERE email = 'sam@example.com'").get().n, 0);
+});
+
+test("sign-in pages let the form's redirect reach the apps (CSP form-action)", async t => {
+  const { req } = fixture(t);
+  const reply = await req(`/auth/link?t=${"a".repeat(43)}`);
+  const policy = reply.headers.get("content-security-policy");
+  const formAction = policy.split(";").map(part => part.trim()).find(part => part.startsWith("form-action"));
+  for (const source of ["'self'", "meetmouse:", "rhino:", "https://app.meetmouse.com"]) {
+    assert.ok(formAction.split(" ").includes(source), source);
+  }
+  // The link form's POST must carry a real Origin for the CSRF check.
+  assert.equal(reply.headers.get("referrer-policy"), "same-origin");
 });

@@ -22,7 +22,10 @@ export const LOGIN_TTL_SECONDS = 15 * 60;
 export const GRANT_TTL_SECONDS = 5 * 60;
 export const SESSION_TTL_SECONDS = 365 * 24 * 60 * 60;
 export const MAX_CODE_ATTEMPTS = 5;
-export const MAX_STARTS_PER_EMAIL_PER_HOUR = 5;
+// Per address and requester (IP bucket), so one requester can't use up
+// someone else's sign-ins; plus a looser per-address cap against mail bombing.
+export const MAX_STARTS_PER_REQUESTER_PER_HOUR = 5;
+export const MAX_STARTS_PER_EMAIL_PER_HOUR = 30;
 export const SESSION_COOKIE = "mm_session";
 const APPS = new Set(["meetmouse", "rhino", "web"]);
 const MAX_REQUEST_BYTES = 8 * 1024;
@@ -72,11 +75,12 @@ function changes(result) {
   return Number(result?.meta?.changes ?? result?.changes ?? 0);
 }
 
-async function readJSON(request, reply) {
+export async function readJSON(request, reply, { allowEmpty = false } = {}) {
   const declared = Number(request.headers.get("content-length") ?? "0");
   if (declared > MAX_REQUEST_BYTES) return { failure: reply.error("Request is too large.", 413) };
   const raw = await request.text();
   if (raw.length > MAX_REQUEST_BYTES) return { failure: reply.error("Request is too large.", 413) };
+  if (allowEmpty && raw.trim() === "") return { body: {} };
   try {
     const body = JSON.parse(raw);
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error();
@@ -117,10 +121,14 @@ async function startSignIn(request, env, url, reply) {
   if (isAppReturn(body.returnUrl) && !challenge) return reply.error("App sign-in needs a challenge.", 400);
 
   const time = now();
+  const ip = request.headers.get("cf-connecting-ip") ?? "local-development";
+  const requester = (await sha256Base64URL(`${ip}|${email}`)).slice(0, 4);
   const recent = await env.DB.prepare(
-    "SELECT count(*) AS n FROM login_tokens WHERE email = ?1 AND created_at > ?2",
-  ).bind(email, time - 3600).first();
-  if (Number(recent?.n ?? 0) >= MAX_STARTS_PER_EMAIL_PER_HOUR) {
+    `SELECT count(*) AS total, sum(requester = ?3) AS mine
+     FROM login_tokens WHERE email = ?1 AND created_at > ?2`,
+  ).bind(email, time - 3600, requester).first();
+  if (Number(recent?.mine ?? 0) >= MAX_STARTS_PER_REQUESTER_PER_HOUR
+      || Number(recent?.total ?? 0) >= MAX_STARTS_PER_EMAIL_PER_HOUR) {
     return reply.error("Too many sign-in emails for this address. Try again in an hour.", 429);
   }
 
@@ -129,14 +137,15 @@ async function startSignIn(request, env, url, reply) {
   const code = randomCode();
   await env.DB.prepare(
     `INSERT INTO login_tokens
-     (id, email, token_hash, code_hash, app, return_url, challenge, created_at, expires_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
+     (id, email, token_hash, code_hash, app, return_url, challenge, requester, created_at, expires_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`,
   ).bind(id, email, await sha256Base64URL(token), await sha256Base64URL(`${id}:${code}`),
-    app, body.returnUrl || null, challenge, time, time + LOGIN_TTL_SECONDS).run();
+    app, body.returnUrl || null, challenge, requester, time, time + LOGIN_TTL_SECONDS).run();
 
   const base = env.PUBLIC_BASE_URL ?? url.origin;
   try {
-    await sendEmail(env, signInEmail({ to: email, code, app, link: `${base}/auth/link?t=${token}` }));
+    await sendEmail(env, signInEmail({ to: email, code, app, link: `${base}/auth/link?t=${token}` }),
+      { idempotencyKey: id });
   } catch (cause) {
     await env.DB.prepare("DELETE FROM login_tokens WHERE id = ?1").bind(id).run();
     if (cause instanceof EmailNotConfigured) return reply.error("Sign-in email isn't set up yet.", 503);
@@ -180,22 +189,27 @@ async function verifyCode(request, env, reply) {
   if (!validDevice(body.device)) return reply.error("Invalid device.", 400);
 
   const time = now();
-  // Only the newest code for an address counts; asking again replaces it.
-  const row = await env.DB.prepare(
-    `SELECT id, code_hash, attempts, expires_at, used_at FROM login_tokens
-     WHERE email = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1`,
-  ).bind(email).first();
+  // Any live code for the address works, so someone asking for more codes
+  // can't invalidate the one already in the person's inbox. Every guess
+  // counts against all live codes for the address (5 each).
+  const live = await env.DB.prepare(
+    `SELECT id, code_hash FROM login_tokens
+     WHERE email = ?1 AND used_at IS NULL AND expires_at > ?2 AND attempts < ?3`,
+  ).bind(email, time, MAX_CODE_ATTEMPTS).all();
+  const rows = live.results ?? [];
   const invalid = () => reply.error("That code is wrong or expired. Ask for a new one.", 401);
-  if (!row || row.used_at !== null || Number(row.expires_at) <= time) return invalid();
-  // Count the attempt before comparing, so parallel guesses can't exceed the cap.
-  const counted = await env.DB.prepare(
-    "UPDATE login_tokens SET attempts = attempts + 1 WHERE id = ?1 AND attempts < ?2 AND used_at IS NULL",
-  ).bind(row.id, MAX_CODE_ATTEMPTS).run();
-  if (changes(counted) !== 1) return invalid();
-  if (await sha256Base64URL(`${row.id}:${code}`) !== row.code_hash) return invalid();
+  if (rows.length === 0) return invalid();
+  await env.DB.prepare(
+    "UPDATE login_tokens SET attempts = attempts + 1 WHERE email = ?1 AND used_at IS NULL AND expires_at > ?2",
+  ).bind(email, time).run();
+  let match = null;
+  for (const row of rows) {
+    if (await sha256Base64URL(`${row.id}:${code}`) === row.code_hash) match = row;
+  }
+  if (!match) return invalid();
   const used = await env.DB.prepare(
-    "UPDATE login_tokens SET used_at = ?2 WHERE id = ?1 AND used_at IS NULL",
-  ).bind(row.id, time).run();
+    "UPDATE login_tokens SET used_at = ?2 WHERE id = ?1 AND used_at IS NULL AND attempts <= ?3",
+  ).bind(match.id, time, MAX_CODE_ATTEMPTS).run();
   if (changes(used) !== 1) return invalid();
 
   const account = await findOrCreateAccount(env, email);
@@ -249,7 +263,20 @@ function linkPage(token) {
 <p>Links work once and expire in 15 minutes.</p>`);
 }
 
-async function redeemLink(request, env, reply) {
+// The POST must come from our own link page. Without this, a site could
+// post the attacker's own fresh link token and sign the victim's browser
+// (or app) into the attacker's account (login CSRF).
+function sameOrigin(request, url) {
+  const origin = request.headers.get("origin");
+  if (origin) return origin === url.origin;
+  const referer = request.headers.get("referer");
+  return typeof referer === "string" && (referer === url.origin || referer.startsWith(`${url.origin}/`));
+}
+
+async function redeemLink(request, env, url, reply) {
+  if (!sameOrigin(request, url)) {
+    return reply.html(page("Sign in", "<h1>Open the link from your email again</h1><p>This sign-in didn't come from our page.</p>"), 403);
+  }
   if (await ipLimited(request, env, "auth-verify")) return reply.html(page("Slow down", "<h1>Too many attempts</h1><p>Try again shortly.</p>"), 429);
   const form = await request.formData().catch(() => null);
   const token = form?.get("t");
@@ -355,7 +382,7 @@ export async function handleAccounts(request, env, url, reply) {
   if (pathname === "/api/auth/logout" && method === "POST") return logout(request, env, url, reply);
   if (pathname === "/api/me" && method === "GET") return me(request, env, url, reply);
   if (pathname === "/auth/link" && method === "GET") return reply.html(linkPage(url.searchParams.get("t")));
-  if (pathname === "/auth/link" && method === "POST") return redeemLink(request, env, reply);
+  if (pathname === "/auth/link" && method === "POST") return redeemLink(request, env, url, reply);
   return null;
 }
 

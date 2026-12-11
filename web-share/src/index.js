@@ -240,7 +240,9 @@ const accountPagePolicy = [
   "style-src 'unsafe-inline'",
   "base-uri 'none'",
   "frame-ancestors 'none'",
-  "form-action 'self'",
+  // The sign-in form's 303 goes on to the app (meetmouse:// or rhino://) or
+  // the web app; Chrome checks form-action against every redirect hop.
+  "form-action 'self' meetmouse: rhino: https://meetmouse.com https://app.meetmouse.com",
 ].join("; ");
 
 const accountReply = {
@@ -250,6 +252,10 @@ const accountReply = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": accountPagePolicy,
     "Content-Type": "text/html; charset=utf-8",
+    // With no-referrer, Chrome sends "Origin: null" on the link page's form
+    // POST and the login-CSRF check can't tell it from a forged one.
+    // same-origin still sends nothing to other sites.
+    "Referrer-Policy": "same-origin",
     ...headers,
   }),
   redirect: (location, status = 302, headers = {}) => new Response(null, {
@@ -301,6 +307,10 @@ export default {
       if (id && request.method === "DELETE") return await revokeShare(request, id, env);
       return error("Not found.", 404);
     } catch {
+      const path = new URL(request.url).pathname;
+      if (/^\/(api\/(auth|me|billing|stripe)|auth|billing)(\/|$)/.test(path)) {
+        return error("Something went wrong. Try again shortly.", 500);
+      }
       // Never reflect thrown database/request details: ciphertext is opaque,
       // and operational errors do not belong in a public response.
       return error("Sharing is temporarily unavailable.", 500);

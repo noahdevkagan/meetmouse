@@ -2762,3 +2762,23 @@ everywhere (a Team tab, one field per row), remember the selected Settings tab
 team page what to do when "Open in MeetMouse" does nothing. Opening Settings from the URL
 handler was left out: `showSettingsWindow:` is not dependable on macOS 14 and the handler has
 no SwiftUI environment.
+
+
+## 2026-12-11: Sync sign-in and billing (PR #95)
+
+- **App sign-in uses a PKCE-style grant, not a session in the URL.** The emailed link's
+  page redirects to `meetmouse://auth?grant=…`; the grant is worthless without the verifier
+  only the app that started sign-in holds (challenge = base64url SHA-256). A custom-scheme
+  URL can be read by any app that registers the scheme, so a session there would be stealable.
+- **Founders' price is a stopgap list.** Nothing server-side can prove a $20 unlock or an
+  AppSumo code yet (unlocks are verified on the Mac), so only addresses in the
+  `FOUNDER_EMAILS` secret qualify until a proof exists. A secret, not a var: the repo is public.
+- **Codes: any live code works; caps are per requester.** Accepting only the newest code let
+  anyone lock a person out by asking for codes. Now every unexpired code for the address is
+  accepted, each guess counts against all of them (5 each), and the send cap is 5/hour per
+  address per IP bucket plus 30/hour per address against mail bombing.
+- **Webhooks apply Stripe's current state.** Stripe events can arrive out of order and share
+  a `created` second, so each subscription/invoice event re-fetches the subscription and
+  applies that, rather than trusting payload order.
+- **Sign-in email is SendFox transactional.** Our own product, Idempotency-Key = login token
+  id; Resend dropped (never configured, nothing to keep).

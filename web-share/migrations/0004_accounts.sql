@@ -20,6 +20,9 @@ CREATE TABLE login_tokens (
     app TEXT NOT NULL,
     return_url TEXT,
     challenge TEXT,
+    -- First 4 hex chars of SHA-256(ip|email): enough to cap one requester
+    -- per address without storing anything that identifies the IP.
+    requester TEXT NOT NULL DEFAULT '',
     attempts INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,

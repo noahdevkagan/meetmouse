@@ -5,7 +5,7 @@
 // Config (see README "Sync accounts"): STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET,
 // STRIPE_PRICE_MONTHLY, STRIPE_PRICE_ANNUAL, optional STRIPE_FOUNDER_PROMO_ID.
 // Live keys (sk_live_/rk_live_) are refused unless STRIPE_LIVE = "true".
-import { authenticate, page } from "./accounts.js";
+import { authenticate, page, readJSON } from "./accounts.js";
 import { entitlement } from "./entitlement.js";
 
 export const TRIAL_DAYS = 14;
@@ -25,14 +25,17 @@ function stripeKey(env) {
   return key;
 }
 
-export async function stripe(env, method, path, params) {
+export async function stripe(env, method, path, params, { idempotencyKey } = {}) {
   const key = stripeKey(env);
-  const body = params ? new URLSearchParams(params).toString() : undefined;
-  const reply = await fetch(`${STRIPE_API}${path}`, {
+  const encoded = params ? new URLSearchParams(params).toString() : "";
+  const body = method === "GET" || !encoded ? undefined : encoded;
+  const query = method === "GET" && encoded ? `?${encoded}` : "";
+  const reply = await fetch(`${STRIPE_API}${path}${query}`, {
     method,
     headers: {
       Authorization: `Bearer ${key}`,
       ...(body ? { "Content-Type": "application/x-www-form-urlencoded" } : {}),
+      ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
     },
     body,
   });
@@ -95,6 +98,10 @@ function periodEnd(subscription) {
 }
 
 const LIVE_STATUSES = new Set(["active", "trialing", "past_due"]);
+// Statuses where a new Checkout would make a second subscription: send the
+// person to the Portal instead. "incomplete" is a first payment still in
+// progress (e.g. 3-D Secure), which becomes active or expires on its own.
+const BLOCKS_CHECKOUT = new Set([...LIVE_STATUSES, "incomplete"]);
 const idOf = value => (typeof value === "string" ? value : value?.id ?? null);
 
 async function accountForSubscription(env, subscription) {
@@ -109,15 +116,22 @@ async function accountForSubscription(env, subscription) {
   return row?.account_id ?? null;
 }
 
-export async function applySubscription(env, subscription, eventCreated) {
+export async function applySubscription(env, subscription, eventCreated, { fresh = false } = {}) {
   const accountID = await accountForSubscription(env, subscription);
   if (!accountID) return "unknown-account";
   const existing = await env.DB.prepare(
     "SELECT stripe_subscription_id, status, past_due_since, event_created_at FROM subscriptions WHERE account_id = ?1",
   ).bind(accountID).first();
-  if (existing?.stripe_subscription_id === subscription.id && Number(existing.event_created_at) > eventCreated) {
+  // Events can arrive out of order, and several can share one `created`
+  // second, so the guard alone can't order them. Callers pass the state
+  // re-fetched from Stripe (fresh = true), which is current whatever the
+  // order; the guard only stops an older event's payload from winning.
+  if (!fresh && existing?.stripe_subscription_id === subscription.id
+      && Number(existing.event_created_at) >= eventCreated) {
     return "stale";
   }
+  const storedEventAt = Math.max(eventCreated,
+    existing?.stripe_subscription_id === subscription.id ? Number(existing.event_created_at ?? 0) : 0);
   // A late event about an old, ended subscription must not replace a live one.
   if (existing?.stripe_subscription_id && existing.stripe_subscription_id !== subscription.id
       && LIVE_STATUSES.has(existing.status) && !LIVE_STATUSES.has(subscription.status)) {
@@ -141,7 +155,7 @@ export async function applySubscription(env, subscription, eventCreated) {
        event_created_at = excluded.event_created_at, updated_at = excluded.updated_at`,
   ).bind(accountID, idOf(subscription.customer), subscription.id, planFor(env, subscription),
     subscription.status, periodEnd(subscription), subscription.cancel_at_period_end ? 1 : 0,
-    pastDueSince, subscription.metadata?.founder === "1" ? 1 : 0, eventCreated, now()).run();
+    pastDueSince, subscription.metadata?.founder === "1" ? 1 : 0, storedEventAt, now()).run();
   return "applied";
 }
 
@@ -158,23 +172,33 @@ async function checkoutCompleted(env, session, eventCreated) {
      VALUES (?1, ?2, 'incomplete', ?3)
      ON CONFLICT (account_id) DO UPDATE SET stripe_customer_id = excluded.stripe_customer_id`,
   ).bind(account.id, idOf(session.customer), now()).run();
-  const subscription = typeof session.subscription === "object"
-    ? session.subscription
-    : await stripe(env, "GET", `/subscriptions/${encodeURIComponent(session.subscription)}`);
+  const subscription = await fetchSubscription(env, idOf(session.subscription));
   subscription.metadata = { account_id: account.id, ...subscription.metadata };
-  return applySubscription(env, subscription, eventCreated);
+  const result = await applySubscription(env, subscription, eventCreated, { fresh: true });
+  if (result === "applied") await cancelOtherSubscriptions(env, idOf(session.customer), subscription.id);
+  return result;
 }
 
-async function paymentFailed(env, invoice, eventCreated) {
-  const subscriptionID = idOf(invoice.subscription)
-    ?? idOf(invoice.parent?.subscription_details?.subscription);
+const fetchSubscription = (env, id) => stripe(env, "GET", `/subscriptions/${encodeURIComponent(id)}`);
+
+// Two Checkouts finished close together (two Macs, two tabs) would bill the
+// customer twice. The one just completed wins; any other live subscription
+// on the same customer is canceled now, prorated.
+async function cancelOtherSubscriptions(env, customerID, keepID) {
+  if (!customerID) return;
+  const list = await stripe(env, "GET", "/subscriptions", { customer: customerID, status: "all", limit: "20" });
+  for (const other of list.data ?? []) {
+    if (other.id === keepID || !BLOCKS_CHECKOUT.has(other.status)) continue;
+    await stripe(env, "DELETE", `/subscriptions/${encodeURIComponent(other.id)}`, { prorate: "true" },
+      { idempotencyKey: `cancel-duplicate-${other.id}` });
+  }
+}
+
+// Subscription and invoice events: apply Stripe's current state, not the
+// event payload, so out-of-order and same-second events can't regress it.
+async function refreshSubscription(env, subscriptionID, eventCreated) {
   if (!subscriptionID) return "ignored";
-  await env.DB.prepare(
-    `UPDATE subscriptions SET status = 'past_due',
-       past_due_since = COALESCE(past_due_since, ?2), updated_at = ?3
-     WHERE stripe_subscription_id = ?1 AND status IN ('active', 'trialing', 'past_due')`,
-  ).bind(subscriptionID, eventCreated, now()).run();
-  return "applied";
+  return applySubscription(env, await fetchSubscription(env, subscriptionID), eventCreated, { fresh: true });
 }
 
 export async function handleStripeEvent(env, event) {
@@ -184,8 +208,10 @@ export async function handleStripeEvent(env, event) {
     case "checkout.session.completed": return checkoutCompleted(env, object, created);
     case "customer.subscription.created":
     case "customer.subscription.updated":
-    case "customer.subscription.deleted": return applySubscription(env, object, created);
-    case "invoice.payment_failed": return paymentFailed(env, object, created);
+    case "customer.subscription.deleted": return refreshSubscription(env, object.id, created);
+    case "invoice.payment_failed":
+      return refreshSubscription(env, idOf(object.subscription)
+        ?? idOf(object.parent?.subscription_details?.subscription), created);
     default: return "ignored";
   }
 }
@@ -219,7 +245,8 @@ async function webhook(request, env, reply) {
 // $20 unlock or an AppSumo code. Nothing server-side can check that today
 // (unlocks are verified on the Mac). Until a proof exists (e.g. the app sends
 // its signed unlock receipt, or AppSumo codes move to this Worker), only
-// addresses listed in FOUNDER_EMAILS (comma-separated) qualify.
+// addresses in the FOUNDER_EMAILS secret (comma-separated; `wrangler secret
+// put FOUNDER_EMAILS`, never a [vars] entry: this repo is public) qualify.
 export function founderEligible(env, email) {
   const list = (env.FOUNDER_EMAILS ?? "").split(",").map(value => value.trim().toLowerCase()).filter(Boolean);
   return list.includes(email.toLowerCase());
@@ -232,12 +259,8 @@ function baseURL(env, url) {
 async function checkout(request, env, url, reply) {
   const account = await authenticate(request, env, url);
   if (!account) return reply.error("Sign in required.", 401);
-  let body = {};
-  try {
-    body = JSON.parse(await request.text() || "{}");
-  } catch {
-    return reply.error("Invalid JSON.", 400);
-  }
+  const { body, failure } = await readJSON(request, reply, { allowEmpty: true });
+  if (failure) return failure;
   const plan = body.plan ?? "monthly";
   const price = plan === "annual" ? env.STRIPE_PRICE_ANNUAL : plan === "monthly" ? env.STRIPE_PRICE_MONTHLY : null;
   if (plan !== "monthly" && plan !== "annual") return reply.error("Plan must be monthly or annual.", 400);
@@ -246,8 +269,15 @@ async function checkout(request, env, url, reply) {
   const existing = await env.DB.prepare(
     "SELECT stripe_customer_id, stripe_subscription_id, status, current_period_end, past_due_since FROM subscriptions WHERE account_id = ?1",
   ).bind(account.accountID).first();
-  if (entitlement(existing, now(), env).entitled) {
-    return reply.error("You already have Sync. Manage it from billing settings.", 409);
+  // Any subscription Stripe may still bill (or is about to) means a second
+  // Checkout would double-charge: hand back the Portal instead.
+  if ((existing?.stripe_subscription_id && BLOCKS_CHECKOUT.has(existing.status))
+      || entitlement(existing, now(), env).entitled) {
+    if (!existing?.stripe_customer_id) return reply.error("You already have Sync.", 409);
+    const portalSession = await stripe(env, "POST", "/billing_portal/sessions", {
+      customer: existing.stripe_customer_id, return_url: `${baseURL(env, url)}/billing/done`,
+    });
+    return reply.json({ url: portalSession.url, portal: true, error: "You already have Sync. Manage it here." }, 409);
   }
   const founder = body.founder === true;
   if (founder && !founderEligible(env, account.email)) {
@@ -276,7 +306,11 @@ async function checkout(request, env, url, reply) {
     params["metadata[founder]"] = "1";
     params["subscription_data[metadata][founder]"] = "1";
   }
-  const session = await stripe(env, "POST", "/checkout/sessions", params);
+  // Same account + same request within 10 minutes = same Checkout Session, so
+  // a double click or a retry from two Macs can't open two subscriptions.
+  const bucket = Math.floor(now() / 600);
+  const session = await stripe(env, "POST", "/checkout/sessions", params,
+    { idempotencyKey: `checkout-${account.accountID}-${plan}-${founder ? "f" : "s"}-${bucket}` });
   return reply.json({ url: session.url });
 }
 
