@@ -16,7 +16,7 @@
 //       With no return URL (or a meetmouse.com one) the browser gets a cookie.
 import { sha256Base64URL } from "./core.js";
 import { EmailNotConfigured, sendEmail, signInEmail } from "./email.js";
-import { entitlement } from "./entitlement.js";
+import { entitlement, lapsedAt, READ_AFTER_LAPSE_DAYS, syncAccess } from "./entitlement.js";
 
 export const LOGIN_TTL_SECONDS = 15 * 60;
 export const GRANT_TTL_SECONDS = 5 * 60;
@@ -179,10 +179,15 @@ async function createSession(env, accountID, device) {
   return { token, expiresAt: time + SESSION_TTL_SECONDS, deviceID };
 }
 
-async function verifyCode(request, env, reply) {
+async function verifyCode(request, env, url, reply) {
   if (await ipLimited(request, env, "auth-verify")) return reply.error("Too many attempts. Try again shortly.", 429);
   const { body, failure } = await readJSON(request, reply);
   if (failure) return failure;
+  // The web app asks for an HttpOnly cookie instead of a token in the body.
+  // Only from our own pages: otherwise a site could post the attacker's
+  // own code and sign the visitor's browser into the attacker's account.
+  const wantsCookie = body.cookie === true;
+  if (wantsCookie && request.headers.get("origin") !== url.origin) return reply.error("Sign in from MeetMouse's own page.", 403);
   const email = normalizeEmail(body.email);
   const code = typeof body.code === "string" ? body.code.replace(/\s/g, "") : "";
   if (!email || !/^\d{6}$/.test(code)) return reply.error("Enter the 6-digit code from the email.", 400);
@@ -214,8 +219,15 @@ async function verifyCode(request, env, reply) {
 
   const account = await findOrCreateAccount(env, email);
   const session = await createSession(env, account.id, body.device);
+  if (wantsCookie) {
+    return reply.json({ expiresAt: session.expiresAt, email: account.email }, 200,
+      { "Set-Cookie": sessionCookie(session.token) });
+  }
   return reply.json({ session: session.token, expiresAt: session.expiresAt, email: account.email });
 }
+
+const sessionCookie = token =>
+  `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_TTL_SECONDS}`;
 
 async function exchangeGrant(request, env, reply) {
   if (await ipLimited(request, env, "auth-verify")) return reply.error("Too many attempts. Try again shortly.", 429);
@@ -303,7 +315,7 @@ async function redeemLink(request, env, url, reply) {
   }
   const account = await findOrCreateAccount(env, row.email);
   const session = await createSession(env, account.id, null);
-  const cookie = `${SESSION_COOKIE}=${session.token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_TTL_SECONDS}`;
+  const cookie = sessionCookie(session.token);
   if (row.return_url) return reply.redirect(row.return_url, 303, { "Set-Cookie": cookie });
   return reply.html(page("Signed in", "<h1>You're signed in</h1><p>You can close this tab.</p>"), 200,
     { "Set-Cookie": cookie });
@@ -345,12 +357,16 @@ async function me(request, env, url, reply) {
   const account = await authenticate(request, env, url);
   if (!account) return reply.error("Sign in required.", 401);
   const subscription = await env.DB.prepare(
-    "SELECT plan, status, current_period_end, cancel_at_period_end, past_due_since, founder FROM subscriptions WHERE account_id = ?1",
+    `SELECT plan, status, current_period_end, cancel_at_period_end, past_due_since, founder, updated_at
+     FROM subscriptions WHERE account_id = ?1`,
   ).bind(account.accountID).first();
   const apps = await env.DB.prepare(
     "SELECT DISTINCT app FROM devices WHERE account_id = ?1 AND app != 'web' ORDER BY app",
   ).bind(account.accountID).all();
-  const state = entitlement(subscription, now(), env);
+  const time = now();
+  const state = entitlement(subscription, time, env);
+  const access = syncAccess(subscription, time, env);
+  const lapsed = state.entitled ? null : lapsedAt(subscription, env);
   return reply.json({
     email: account.email,
     entitled: state.entitled,
@@ -360,6 +376,12 @@ async function me(request, env, url, reply) {
     cancel_at_period_end: Boolean(subscription?.cancel_at_period_end),
     founder: Boolean(subscription?.founder),
     apps: (apps.results ?? []).map(row => row.app),
+    // Synced items stay readable for 30 days after Sync lapses (web app).
+    sync: {
+      read: access.read,
+      write: access.write,
+      read_until: access.read && lapsed !== null ? lapsed + READ_AFTER_LAPSE_DAYS * 24 * 60 * 60 : null,
+    },
   });
 }
 
@@ -377,7 +399,7 @@ export async function handleAccounts(request, env, url, reply) {
   const { pathname } = url;
   const method = request.method;
   if (pathname === "/api/auth/start" && method === "POST") return startSignIn(request, env, url, reply);
-  if (pathname === "/api/auth/verify" && method === "POST") return verifyCode(request, env, reply);
+  if (pathname === "/api/auth/verify" && method === "POST") return verifyCode(request, env, url, reply);
   if (pathname === "/api/auth/exchange" && method === "POST") return exchangeGrant(request, env, reply);
   if (pathname === "/api/auth/logout" && method === "POST") return logout(request, env, url, reply);
   if (pathname === "/api/me" && method === "GET") return me(request, env, url, reply);

@@ -4,6 +4,10 @@ import viewerJS from "./viewer.js.txt";
 import teamHTML from "./team.html";
 import teamCSS from "./team.css";
 import teamJS from "./team.js.txt";
+import appHTML from "./app.html";
+import appCSS from "./app.css";
+import appJS from "./app.js.txt";
+import appCoreJS from "./app-core.js.txt";
 import { shareIDFromPath, sha256Base64URL, validateCreateBody } from "./core.js";
 import {
   appSumoUrl, landingHTML, latestDMG, recordReferralClick, referralCount, referralRoute, statusHTML,
@@ -44,10 +48,11 @@ function response(body, status, headers = {}) {
   });
 }
 
-function json(value, status = 200) {
+function json(value, status = 200, headers = {}) {
   return response(JSON.stringify(value), status, {
     "Cache-Control": "no-store",
     "Content-Type": "application/json; charset=utf-8",
+    ...headers,
   });
 }
 
@@ -225,6 +230,17 @@ function serveViewerAsset(pathname) {
       "Content-Type": "text/javascript; charset=utf-8",
     });
   }
+  const app = {
+    "/app/assets/app-v1.css": [appCSS, "text/css"],
+    "/app/assets/app-v1.js": [appJS, "text/javascript"],
+    "/app/assets/core-v1.js": [appCoreJS, "text/javascript"],
+  }[pathname];
+  if (app) {
+    return response(app[0], 200, {
+      "Cache-Control": "public, max-age=3600",
+      "Content-Type": `${app[1]}; charset=utf-8`,
+    });
+  }
   return null;
 }
 
@@ -287,6 +303,15 @@ export default {
       }
       if (request.method === "GET" && isTeamPagePath(url.pathname)) {
         return response(teamHTML, 200, {
+          "Cache-Control": "no-store",
+          "Content-Security-Policy": contentSecurityPolicy,
+          "Content-Type": "text/html; charset=utf-8",
+        });
+      }
+      // Sync web app: one page, routes in the fragment. Same strict CSP as
+      // the viewers (own scripts and styles only, connect to this origin).
+      if (request.method === "GET" && (url.pathname === "/app" || url.pathname === "/app/")) {
+        return response(appHTML, 200, {
           "Cache-Control": "no-store",
           "Content-Security-Policy": contentSecurityPolicy,
           "Content-Type": "text/html; charset=utf-8",

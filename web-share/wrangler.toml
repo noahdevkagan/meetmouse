@@ -116,6 +116,15 @@ zone_name = "meetmouse.com"
 pattern = "meetmouse.com/api/sync/*"
 zone_name = "meetmouse.com"
 
+# Sync web app (PR 3): the page and its assets.
+[[routes]]
+pattern = "meetmouse.com/app"
+zone_name = "meetmouse.com"
+
+[[routes]]
+pattern = "meetmouse.com/app/*"
+zone_name = "meetmouse.com"
+
 [[routes]]
 pattern = "meetmouse.com/auth/*"
 zone_name = "meetmouse.com"

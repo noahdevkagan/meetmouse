@@ -76,6 +76,7 @@ test("start emails a 6-digit code and a link; the code signs in once", async t =
   assert.deepEqual(me, {
     email: "pat@example.com", entitled: false, plan: null, status: "none", renews_at: null,
     cancel_at_period_end: false, founder: false, apps: ["rhino"],
+    sync: { read: false, write: false, read_until: null },
   });
 });
 

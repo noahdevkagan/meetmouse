@@ -1,0 +1,535 @@
+// Mouse+Rhino Sync web app (meetmouse.com/app). Plain module, no third-party
+// code. Everything the server returns is sealed; it is opened here with the
+// items key, which lives only in this browser's IndexedDB as a
+// non-extractable CryptoKey. Read-only in v1.
+import {
+  WrongRecoveryKey, envelopeFingerprint, formatDuration, importItemsKey, itemsKeyFromRecovery,
+  markdownBlocks, matches, meetingFromPayload, openItem, pairingKeyFromHash, parseRecoveryKey, parseTranscript,
+} from "/app/assets/core-v1.js";
+
+const APP = "meetmouse";
+const $ = selector => document.querySelector(selector);
+const views = ["#loading", "#signIn", "#paywall", "#unlock", "#list", "#meeting"];
+
+const state = {
+  me: null,
+  key: null,          // CryptoKey (AES-GCM, decrypt only, non-extractable)
+  fingerprint: null,  // the envelope the key belongs to
+  meetings: new Map(),
+  loaded: false,
+  email: "",
+};
+
+function show(view) {
+  for (const id of views) $(id).hidden = id !== view;
+  window.scrollTo(0, 0);
+}
+
+function setStatus(id, text, isError = false) {
+  const node = $(id);
+  node.textContent = text;
+  node.classList.toggle("error", isError);
+}
+
+// ---- IndexedDB: the key and a cache of sealed items ----------------------
+
+function openDB() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open("meetmouse-sync", 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore("keys");
+      request.result.createObjectStore("sealed");
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function idb(store, mode, work) {
+  const db = await openDB();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(store, mode);
+      const request = work(tx.objectStore(store));
+      tx.oncomplete = () => resolve(request?.result);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+const loadKey = () => idb("keys", "readonly", store => store.get("items"));
+const saveKey = record => idb("keys", "readwrite", store => store.put(record, "items"));
+const getSealed = id => idb("sealed", "readonly", store => store.get(id));
+const putSealed = (id, record) => idb("sealed", "readwrite", store => store.put(record, id));
+const deleteSealed = id => idb("sealed", "readwrite", store => store.delete(id));
+
+async function forgetKey() {
+  state.key = null;
+  state.fingerprint = null;
+  state.meetings.clear();
+  state.loaded = false;
+  await idb("keys", "readwrite", store => store.clear());
+  await idb("sealed", "readwrite", store => store.clear());
+}
+
+// ---- API ------------------------------------------------------------------
+
+async function api(path, { method = "GET", body } = {}) {
+  const response = await fetch(path, {
+    method,
+    credentials: "same-origin",
+    headers: body === undefined ? {} : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return response;
+}
+
+async function errorText(response, fallback) {
+  try {
+    return (await response.json()).error || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+// ---- Boot -----------------------------------------------------------------
+
+async function takePairingLink() {
+  const raw = pairingKeyFromHash(location.hash);
+  if (location.hash.startsWith("#pair=")) history.replaceState(null, "", "/app");
+  if (!raw) return;
+  try {
+    const key = await importItemsKey(raw);
+    // Checked against the account's items when the list first loads.
+    await idb("sealed", "readwrite", store => store.clear());
+    await saveKey({ key, email: null, fingerprint: null });
+  } finally {
+    raw.fill(0);
+  }
+}
+
+async function boot() {
+  await takePairingLink();
+  const response = await api("/api/me");
+  if (response.status === 401) return showSignIn();
+  if (!response.ok) {
+    show("#signIn");
+    return setStatus("#signInStatus", "Couldn't reach MeetMouse. Reload to try again.", true);
+  }
+  state.me = await response.json();
+  $("#account").hidden = false;
+  $("#accountEmail").textContent = state.me.email;
+  const access = state.me.sync ?? { read: state.me.entitled, write: state.me.entitled };
+  if (!access.read) return show("#paywall");
+  if (!state.me.entitled) {
+    const until = access.read_until ? new Date(access.read_until * 1000).toLocaleDateString() : null;
+    showBanner(`Sync has ended. Your meetings stay readable${until ? ` until ${until}` : " for 30 days"}.`,
+      "Restart Sync", () => checkout("monthly", "#bannerText"));
+  }
+  await unlockFromStore();
+}
+
+function showBanner(text, buttonText, action) {
+  $("#banner").hidden = false;
+  $("#bannerText").textContent = text;
+  const button = $("#bannerButton");
+  button.textContent = buttonText;
+  button.onclick = action;
+}
+
+async function serverEnvelope() {
+  const response = await api("/api/sync/key");
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(await errorText(response, "Couldn't load your sync key."));
+  return (await response.json()).envelope;
+}
+
+async function unlockFromStore() {
+  show("#loading");
+  let envelope;
+  try {
+    envelope = await serverEnvelope();
+  } catch (error) {
+    show("#unlock");
+    return setStatus("#unlockStatus", error.message, true);
+  }
+  if (!envelope) {
+    await forgetKey();
+    show("#unlock");
+    $("#recoveryForm").hidden = true;
+    return setStatus("#unlockStatus", "Sync isn't set up on a Mac yet. Turn it on in MeetMouse → Settings → Sync, then reload this page.");
+  }
+  const fingerprint = await envelopeFingerprint(envelope);
+  const stored = await loadKey();
+  if (stored?.key && stored.email && stored.email !== state.me.email) await forgetKey();
+  else if (stored?.key && stored.fingerprint && stored.fingerprint !== fingerprint) {
+    await forgetKey();
+    show("#unlock");
+    return setStatus("#unlockStatus", "Sync was reset on one of your Macs. Unlock again with the new recovery key.", true);
+  } else if (stored?.key) {
+    state.key = stored.key;
+    state.fingerprint = fingerprint;
+    if (!stored.email || !stored.fingerprint) {
+      await saveKey({ key: stored.key, email: state.me.email, fingerprint, unverified: true });
+    }
+    $("#lockButton").hidden = false;
+    return route();
+  }
+  state.envelope = envelope;
+  show("#unlock");
+  $("#recoveryInput").focus();
+}
+
+// ---- Sign in --------------------------------------------------------------
+
+function showSignIn() {
+  show("#signIn");
+  $("#emailForm").hidden = false;
+  $("#codeForm").hidden = true;
+  $("#emailInput").focus();
+}
+
+$("#emailForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const email = $("#emailInput").value.trim();
+  setStatus("#signInStatus", "Sending…");
+  const body = { email, app: "web" };
+  if (location.hostname === "meetmouse.com") body.returnUrl = `${location.origin}/app`;
+  const response = await api("/api/auth/start", { method: "POST", body });
+  if (!response.ok) return setStatus("#signInStatus", await errorText(response, "Couldn't send the code."), true);
+  state.email = email;
+  $("#codeEmail").textContent = email;
+  $("#emailForm").hidden = true;
+  $("#codeForm").hidden = false;
+  setStatus("#signInStatus", "Or open the link in the email in this browser.");
+  $("#codeInput").focus();
+});
+
+$("#codeForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  setStatus("#signInStatus", "Checking…");
+  const response = await api("/api/auth/verify", {
+    method: "POST",
+    body: { email: state.email, code: $("#codeInput").value, cookie: true, device: { app: "web", name: "Web browser" } },
+  });
+  if (!response.ok) return setStatus("#signInStatus", await errorText(response, "That code didn't work."), true);
+  setStatus("#signInStatus", "");
+  $("#codeInput").value = "";
+  await boot();
+});
+
+$("#differentEmail").addEventListener("click", () => {
+  setStatus("#signInStatus", "");
+  showSignIn();
+});
+
+// ---- Paywall --------------------------------------------------------------
+
+async function checkout(plan, statusID) {
+  const status = statusID === "#bannerText" ? null : statusID;
+  if (status) setStatus(status, "Opening checkout…");
+  const response = await api("/api/billing/checkout", { method: "POST", body: { plan, returnTo: "web" } });
+  const reply = await response.json().catch(() => ({}));
+  // 409 carries the billing portal when a subscription already exists.
+  if (reply.url && /^https:\/\//.test(reply.url)) return location.assign(reply.url);
+  const message = reply.error || "Checkout isn't available right now.";
+  if (status) setStatus(status, message, true);
+  else $("#bannerText").textContent = message;
+}
+
+$("#checkoutMonthly").addEventListener("click", () => checkout("monthly", "#paywallStatus"));
+$("#checkoutAnnual").addEventListener("click", () => checkout("annual", "#paywallStatus"));
+
+// ---- Unlock ---------------------------------------------------------------
+
+$("#recoveryForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const input = $("#recoveryInput");
+  const recovery = parseRecoveryKey(input.value);
+  if (!recovery) return setStatus("#unlockStatus", "That doesn't look like a recovery key: 8 groups of 4 letters and numbers.", true);
+  setStatus("#unlockStatus", "Unlocking…");
+  try {
+    const envelope = state.envelope ?? await serverEnvelope();
+    const key = await itemsKeyFromRecovery(recovery, envelope);
+    const fingerprint = await envelopeFingerprint(envelope);
+    await saveKey({ key, email: state.me.email, fingerprint });
+    state.key = key;
+    state.fingerprint = fingerprint;
+    input.value = "";
+    setStatus("#unlockStatus", "");
+    $("#lockButton").hidden = false;
+    route();
+  } catch (error) {
+    setStatus("#unlockStatus", error instanceof WrongRecoveryKey
+      ? "That recovery key doesn't open this account. Check it and try again."
+      : "Couldn't unlock. Reload and try again.", true);
+  } finally {
+    recovery.fill(0);
+  }
+});
+
+$("#lockButton").addEventListener("click", async () => {
+  await forgetKey();
+  $("#lockButton").hidden = true;
+  history.replaceState(null, "", "/app");
+  await unlockFromStore();
+});
+
+$("#signOutButton").addEventListener("click", async () => {
+  await forgetKey();
+  await api("/api/auth/logout", { method: "POST" }).catch(() => null);
+  location.replace("/app");
+});
+
+// ---- Meetings -------------------------------------------------------------
+
+async function changedItems() {
+  const live = new Map();
+  let since = 0;
+  for (let page = 0; page < 200; page++) {
+    const response = await api(`/api/sync/changes?app=${APP}&since=${since}`);
+    if (!response.ok) throw new Error(await errorText(response, "Couldn't load your meetings."));
+    const reply = await response.json();
+    for (const item of reply.items) {
+      if (item.deleted) live.delete(item.id);
+      else live.set(item.id, item);
+    }
+    since = reply.cursor;
+    if (!reply.more) break;
+  }
+  return [...live.values()];
+}
+
+async function sealedItem(item) {
+  const cached = await getSealed(item.id).catch(() => null);
+  if (cached && cached.version === item.version) return cached.bytes;
+  const response = await api(`/api/sync/items/${APP}/${item.id}`);
+  if (!response.ok) throw new Error("fetch failed");
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  await putSealed(item.id, { version: item.version, bytes }).catch(() => null);
+  return bytes;
+}
+
+async function openMeeting(item) {
+  const bytes = await sealedItem(item);
+  try {
+    return meetingFromPayload(item.id, await openItem(bytes, state.key, APP, item.id));
+  } catch (error) {
+    await deleteSealed(item.id).catch(() => null);
+    throw error;
+  }
+}
+
+async function loadMeetings() {
+  setStatus("#listStatus", "Decrypting your meetings…");
+  const items = await changedItems();
+  state.meetings.clear();
+  let failed = 0;
+  let opened = 0;
+  const queue = [...items].sort((a, b) => b.updated_at - a.updated_at);
+  const workers = Array.from({ length: Math.min(6, queue.length) }, async () => {
+    while (queue.length) {
+      const item = queue.shift();
+      try {
+        state.meetings.set(item.id, await openMeeting(item));
+        opened += 1;
+      } catch {
+        failed += 1;
+      }
+      if ((opened + failed) % 10 === 0) renderList();
+    }
+  });
+  await Promise.all(workers);
+  const stored = await loadKey();
+  if (items.length && !opened && stored?.unverified) {
+    // A paired key that opens nothing came from another account or an old key.
+    await forgetKey();
+    show("#unlock");
+    return setStatus("#unlockStatus", "That link or QR code is from a different account or an old key. Use your recovery key instead.", true);
+  }
+  if (stored?.unverified && opened) await saveKey({ key: stored.key, email: stored.email, fingerprint: stored.fingerprint });
+  state.loaded = true;
+  setStatus("#listStatus", failed ? `${failed} meeting${failed === 1 ? "" : "s"} couldn't be opened.` : "", Boolean(failed));
+}
+
+function sortedMeetings() {
+  return [...state.meetings.values()].sort((a, b) => (b.startedAt?.getTime() ?? 0) - (a.startedAt?.getTime() ?? 0));
+}
+
+const dateFormat = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+
+function metaLine(meeting) {
+  return [
+    meeting.startedAt ? `${dateFormat.format(meeting.startedAt)}, ${timeFormat.format(meeting.startedAt)}` : "",
+    formatDuration(meeting.durationMin),
+  ].filter(Boolean).join(" · ");
+}
+
+function renderList() {
+  const query = $("#searchInput").value.trim();
+  const list = $("#meetings");
+  const rows = sortedMeetings().filter(meeting => !query || matches(meeting, query));
+  list.replaceChildren(...rows.map(meeting => {
+    const row = document.createElement("li");
+    const link = document.createElement("a");
+    link.href = `#m/${meeting.id}`;
+    link.className = "meeting-row";
+    const title = document.createElement("span");
+    title.className = "meeting-title";
+    title.textContent = meeting.title;
+    const meta = document.createElement("span");
+    meta.className = "meeting-meta";
+    meta.textContent = metaLine(meeting);
+    link.append(title, meta);
+    row.append(link);
+    return row;
+  }));
+  if (state.loaded && !rows.length) {
+    setStatus("#listStatus", query ? "No meetings match that search." : "No synced meetings yet. They appear here after MeetMouse uploads them.");
+  } else if (state.loaded && !$("#listStatus").classList.contains("error")) {
+    setStatus("#listStatus", query ? `${rows.length} match${rows.length === 1 ? "" : "es"}` : "");
+  }
+}
+
+$("#searchInput").addEventListener("input", renderList);
+
+// ---- One meeting ----------------------------------------------------------
+
+const SECTION_TITLES = { Review: "Notes", Transcript: "Transcript", "Pre-Call Context": "Before the call", "Planned Questions": "Planned questions" };
+const SECTION_ORDER = ["Review", "Transcript", "Pre-Call Context", "Planned Questions"];
+
+function sectionNode(title) {
+  const node = document.createElement("section");
+  const heading = document.createElement("h2");
+  heading.textContent = title;
+  node.append(heading);
+  return node;
+}
+
+function renderBlocks(node, body) {
+  for (const block of markdownBlocks(body)) {
+    if (block.type === "list") {
+      const list = document.createElement("ul");
+      for (const item of block.items) {
+        const row = document.createElement("li");
+        row.textContent = item.checked === null ? item.text : `${item.checked ? "☑" : "☐"} ${item.text}`;
+        list.append(row);
+      }
+      node.append(list);
+    } else {
+      const element = document.createElement(block.type === "heading" ? "h3" : "p");
+      element.textContent = block.text;
+      node.append(element);
+    }
+  }
+}
+
+function renderTranscript(node, body) {
+  const list = document.createElement("ol");
+  list.className = "transcript";
+  for (const turn of parseTranscript(body)) {
+    const row = document.createElement("li");
+    if (turn.speaker) {
+      const who = document.createElement("span");
+      who.className = "speaker";
+      who.textContent = turn.speaker;
+      const time = document.createElement("span");
+      time.className = "time";
+      time.textContent = turn.time;
+      row.append(who, time);
+    }
+    const text = document.createElement("p");
+    text.textContent = turn.text;
+    row.append(text);
+    list.append(row);
+  }
+  node.append(list);
+}
+
+function showMeeting(meeting) {
+  show("#meeting");
+  $("#meetingTitle").textContent = meeting.title;
+  const meta = metaLine(meeting);
+  $("#meetingMeta").textContent = [meta, meeting.participants.join(", ")].filter(Boolean).join(" · ");
+  setStatus("#meetingStatus", "");
+  const container = $("#meetingSections");
+  container.replaceChildren();
+  const sections = [...meeting.sections]
+    .filter(section => SECTION_TITLES[section.name] && section.body)
+    .sort((a, b) => SECTION_ORDER.indexOf(a.name) - SECTION_ORDER.indexOf(b.name));
+  if (!sections.some(section => section.name === "Review")) {
+    const empty = sectionNode("Notes");
+    const note = document.createElement("p");
+    note.className = "muted";
+    note.textContent = "No AI notes for this meeting yet.";
+    empty.append(note);
+    container.append(empty);
+  }
+  for (const section of sections) {
+    const node = sectionNode(SECTION_TITLES[section.name]);
+    if (section.name === "Transcript") renderTranscript(node, section.body);
+    else renderBlocks(node, section.body);
+    container.append(node);
+  }
+  $("#copyButton").onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(meeting.markdown);
+      setStatus("#meetingStatus", "Copied.");
+    } catch {
+      setStatus("#meetingStatus", "Couldn't copy. Use Download instead.", true);
+    }
+  };
+  $("#downloadButton").onclick = () => {
+    const url = URL.createObjectURL(new Blob([meeting.markdown], { type: "text/markdown;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = meeting.fileName.replace(/[\\/]/g, "_");
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+}
+
+// ---- Routing --------------------------------------------------------------
+
+async function route() {
+  if (!state.key) return;
+  if (!state.loaded) {
+    show("#list");
+    try {
+      await loadMeetings();
+    } catch (error) {
+      return setStatus("#listStatus", error.message, true);
+    }
+    if (!state.key) return;
+  }
+  const match = /^#m\/([A-Za-z0-9_-]{22})$/.exec(location.hash);
+  const meeting = match && state.meetings.get(match[1]);
+  if (meeting) return showMeeting(meeting);
+  if (match) history.replaceState(null, "", "/app");
+  show("#list");
+  renderList();
+}
+
+window.addEventListener("hashchange", async () => {
+  if (location.hash.startsWith("#pair=")) {
+    await takePairingLink();
+    return boot();
+  }
+  route();
+});
+$("#backLink").addEventListener("click", event => {
+  event.preventDefault();
+  history.pushState(null, "", "/app");
+  route();
+});
+
+boot().catch(() => {
+  show("#signIn");
+  setStatus("#signInStatus", "Something went wrong. Reload to try again.", true);
+});

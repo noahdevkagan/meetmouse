@@ -294,8 +294,9 @@ async function checkout(request, env, url, reply) {
     client_reference_id: account.accountID,
     "metadata[account_id]": account.accountID,
     "subscription_data[metadata][account_id]": account.accountID,
-    success_url: `${base}/billing/done`,
-    cancel_url: `${base}/billing/canceled`,
+    // The web app comes back to itself; the Macs poll /api/me instead.
+    success_url: body.returnTo === "web" ? `${base}/app` : `${base}/billing/done`,
+    cancel_url: body.returnTo === "web" ? `${base}/app` : `${base}/billing/canceled`,
   };
   // One free trial per account: someone who already had a subscription pays from day one.
   if (!existing?.stripe_subscription_id) params["subscription_data[trial_period_days]"] = String(TRIAL_DAYS);

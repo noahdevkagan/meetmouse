@@ -2827,3 +2827,18 @@ no SwiftUI environment.
   only changed files are read and hashed every 5 minutes.
 - **Sync Keychain items are AfterFirstUnlockThisDeviceOnly**, so uploads continue while the
   screen is locked; never synchronizable.
+- **Sync web app lives at meetmouse.com/app, not app.meetmouse.com** (PR 3, Dec 11). The
+  session cookie is host-only on meetmouse.com, sign-in links use PUBLIC_BASE_URL, and the
+  Worker already owns meetmouse.com/api/*; a subdomain would need its own cookie and routes.
+  app.meetmouse.com can redirect to /app later.
+- **The browser holds only the items key, never the account or recovery key.** It can decrypt
+  items but can't open the envelope or derive item IDs, so a stolen browser profile can't
+  re-key anything. Imported non-extractable into IndexedDB; Lock/Sign out delete it.
+- **Mac → browser pairing is a link with the items key in the URL fragment**
+  (`/app#pair=…`, "Open on the web" button and a QR that hides after 60 s). The Mac drops the
+  recovery key after "I saved it", so pairing can't reuse it; fragments never reach the
+  server, and the page strips it from the address bar at once. Trade-off: the QR shows a key
+  on screen, so the UI says to show it only to your own phone.
+- **Web sign-in returns an HttpOnly cookie (`cookie: true` on verify), refused cross-origin**
+  so script on the page never sees the session token and another site can't log a visitor
+  into the attacker's account (login CSRF).
