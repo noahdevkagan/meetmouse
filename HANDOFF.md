@@ -5,6 +5,39 @@ Auto-injected into every Claude session in this repo (SessionStart hook in
 Keep it short: current state, outstanding work, and the prompt to start from.
 The durable "why" behind choices goes in `decisions.md`, not here.
 
+## Current state (2026-12-11): Mouse+Rhino Sync PR 2, MeetMouse sync (branch sync-meetmouse, draft, base sync-accounts)
+
+Spec: https://claude.ai/artifact/VE1xvACFPrXFNuRhxDUY9U. Stacked on PR 1 (#95). Not deployed.
+
+- Worker: `migrations/0005_sync_items.sql`, `src/sync.js` (PUT/GET/DELETE
+  `/api/sync/items/<app>/<id>`, `/api/sync/changes`, `/api/sync/key` envelope create-once +
+  start over), `syncAccess` in `src/entitlement.js` (write = entitled; read/delete = 30 days
+  after lapse). R2 binding `SYNC_BUCKET` → bucket `meetmouse-sync` and route
+  `meetmouse.com/api/sync/*` in `wrangler.toml`. Tests `test/sync.test.mjs` (R2 mocked in
+  harness). README → "Sync storage".
+- App: `Models/SyncCore.swift` (pure: AES-GCM sealing, HKDF recovery envelope, Crockford
+  recovery key, payload, ledger + retry queue, restore dedupe), `Engine/SyncService.swift`
+  (HTTP), `Views/SyncViews.swift` (`SyncManager`, Keychain, Settings → Sync tab, sidebar
+  `SyncedBadge`). Wired in MeetMouseApp (tab, `meetmouse://auth?grant=`, eager init) and the
+  ContentView sidebar row. Builds clean; the UI has never been clicked.
+- Gate: `tests/sync/run.sh` (shares vectors with `web-share/test/sync.test.mjs`), in
+  push-gate.sh and test-gate.yml.
+
+Before it can go live (Noah), on top of PR 1's list:
+1. `wrangler r2 bucket create meetmouse-sync` BEFORE the next release: the release deploys
+   web-share and a missing bucket fails the deploy.
+2. Click through on a dev build against a local Worker (`MC_SYNC_API_BASE_URL=http://localhost:8787`,
+   `npx wrangler dev` with `EMAIL_PROVIDER=test`): turn on → code → (fake an entitled row in
+   local D1) → recovery key → uploads; then a second user account on the same Mac with the
+   recovery key to check restore.
+
+Known limits: restore only fetches meetings this Mac lacks (never overwrites or deletes a
+local file; remote deletes don't delete locally); last write wins across Macs; meetings over
+8 MB sealed are skipped; Private-switch meetings DO sync (it's the user's own backup).
+
+Next: PR 3 web app (decrypt with WebCrypto, format in SyncCore.swift header), PR 4 Rhino,
+PR 5 Teams.
+
 ## Current state (2026-12-11): Mouse+Rhino Sync PR 1, accounts + billing (branch sync-accounts, draft PR #95)
 
 Spec: https://claude.ai/artifact/VE1xvACFPrXFNuRhxDUY9U. Server only, in `web-share/`. Not deployed.

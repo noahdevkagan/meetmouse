@@ -32,3 +32,35 @@ export function entitlement(subscription, now, env) {
       return { entitled: false, renewsAt };
   }
 }
+
+// Synced data after Sync lapses: writes stop the moment the account is no
+// longer entitled, reads (download, export, restore) carry on for
+// READ_AFTER_LAPSE_DAYS so nobody loses their notes to a failed card.
+export const READ_AFTER_LAPSE_DAYS = 30;
+
+/// When the account stopped being entitled (seconds), or null if it never
+/// had a subscription. Best estimate from what Stripe told us.
+export function lapsedAt(subscription, env) {
+  if (!subscription) return null;
+  const grace = graceSeconds(env);
+  const candidates = [];
+  if (subscription.current_period_end !== null && subscription.current_period_end !== undefined) {
+    candidates.push(Number(subscription.current_period_end) + grace);
+  }
+  if (subscription.past_due_since !== null && subscription.past_due_since !== undefined) {
+    candidates.push(Number(subscription.past_due_since) + grace);
+  }
+  // A canceled or unpaid row's last update is when that happened.
+  if (subscription.updated_at !== null && subscription.updated_at !== undefined) {
+    candidates.push(Number(subscription.updated_at));
+  }
+  return candidates.length ? Math.max(...candidates) : null;
+}
+
+/// { write, read } for the sync storage API.
+export function syncAccess(subscription, now, env) {
+  if (entitlement(subscription, now, env).entitled) return { write: true, read: true };
+  const lapsed = lapsedAt(subscription, env);
+  const read = lapsed !== null && now <= lapsed + READ_AFTER_LAPSE_DAYS * 24 * 60 * 60;
+  return { write: false, read };
+}

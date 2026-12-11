@@ -131,3 +131,29 @@ only addresses in `FOUNDER_EMAILS` qualify (TODO in `billing.js`).
 
 `npm test` covers sign-in, signed webhook fixtures (Stripe API stubbed) and
 entitlement (`test/accounts.test.mjs`, `test/billing.test.mjs`).
+
+## Sync storage (sealed items)
+
+The Worker stores ciphertext only. Each Mac seals an item with a key derived
+from the account key it keeps in Keychain; the server never sees that key or
+any plaintext, only sizes and dates. Blobs live in R2 (`SYNC_BUCKET`, bucket
+`meetmouse-sync`, key `sync/<account>/<app>/<item>`); metadata in D1
+(`sync_items`, migration 0005). Create the bucket once before the first
+deploy: `wrangler r2 bucket create meetmouse-sync`. Without the binding the
+routes answer 503.
+
+| Route | What it does |
+|---|---|
+| `PUT /api/sync/items/<app>/<id>` | Raw sealed bytes (first byte `1`, 30 B–8 MB). Needs Sync (402 otherwise). Last write wins; returns `{version, seq, size}`. 507 past 2 GB or 50,000 items. |
+| `GET /api/sync/items/<app>/<id>` | The sealed bytes, `X-Sync-Version`. |
+| `DELETE /api/sync/items/<app>/<id>` | Removes the blob and leaves a tombstone in the change list. |
+| `GET /api/sync/changes?app=&since=&limit=` | Items changed after cursor `since`, oldest first: `{items, cursor, more, writable}`. |
+| `GET /api/sync/key` | The sealed account-key envelope `{v, salt, nonce, ciphertext}` (opened with the recovery key on a new Mac). 404 if none. |
+| `PUT /api/sync/key` `{envelope}` | Create once; 409 if one exists. |
+| `DELETE /api/sync/key` | Start over (lost recovery key): wipes the envelope, every item and its blobs. |
+
+`<app>` is `meetmouse` or `rhino`; `<id>` is 22 base64url characters (an HMAC
+of the file name, so it says nothing). Writes need an entitled account; reads
+and deletes keep working for 30 days after Sync lapses so people can export.
+The sealing format (AES-GCM, HKDF recovery wrap) is pinned by shared vectors
+in `test/sync.test.mjs` and `tests/sync` (the Mac side).

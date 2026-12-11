@@ -1,0 +1,150 @@
+import CryptoKit
+import Foundation
+
+private var failed = false
+
+private func check(_ condition: Bool, _ label: String, _ detail: String = "") {
+    print("sync \(label): \(condition ? "PASS" : "FAIL\(detail.isEmpty ? "" : " — \(detail)")")")
+    if !condition { failed = true }
+}
+
+@main
+struct SyncTests {
+    static func main() throws {
+        // Vectors shared with web-share/test/sync.test.mjs: account key is
+        // bytes 0..31, recovery key 100..119, salt 0x10..0x1f, nonce 0xa0..0xab.
+        let accountKey = Data((0..<32).map { UInt8($0) })
+        let recovery = Data((0..<20).map { UInt8(100 + $0) })
+        let salt = Data((0..<16).map { UInt8(0x10 + $0) })
+        let nonce = try AES.GCM.Nonce(data: Data((0..<12).map { UInt8(0xa0 + $0) }))
+
+        check(SyncCrypto.base64URL(SyncCrypto.itemsKey(accountKey: accountKey))
+                == "7aH-bMMP_JwPySR1KUpMoMtE2rNNGxQpdZUtXd8h4zE", "items key matches WebCrypto")
+        let id = SyncCrypto.itemID(accountKey: accountKey, app: "meetmouse",
+                                   fileName: "2026-01-02T10-00_demo.md")
+        check(id == "5Xvq7xibLB8LR49xYwt24A", "item id matches WebCrypto", id)
+        check(id.count == 22, "item id is 22 characters (the Worker's route shape)")
+        check(SyncCrypto.itemID(accountKey: accountKey, app: "rhino", fileName: "2026-01-02T10-00_demo.md") != id,
+              "the same file name in another app is another item")
+
+        let blob = try SyncCrypto.seal(Data(#"{"hello":"sync"}"#.utf8), accountKey: accountKey,
+                                       app: "meetmouse", itemID: id, nonce: nonce)
+        check(SyncCrypto.base64URL(blob) == "AaChoqOkpaanqKmqqw4WOW6HbKpOHjUv7qF8xUlZdnZu6NktcvHWkZyubQvc",
+              "sealed blob matches WebCrypto", SyncCrypto.base64URL(blob))
+        check(try SyncCrypto.open(blob, accountKey: accountKey, app: "meetmouse", itemID: id)
+                == Data(#"{"hello":"sync"}"#.utf8), "blob opens")
+        check((try? SyncCrypto.open(blob, accountKey: accountKey, app: "meetmouse", itemID: "x" + id.dropFirst())) == nil,
+              "a blob moved to another item id doesn't open")
+        check((try? SyncCrypto.open(blob, accountKey: Data(repeating: 9, count: 32), app: "meetmouse", itemID: id)) == nil,
+              "another account's key doesn't open it")
+        var tampered = blob
+        tampered[tampered.count - 1] ^= 1
+        check((try? SyncCrypto.open(tampered, accountKey: accountKey, app: "meetmouse", itemID: id)) == nil,
+              "a flipped bit is rejected")
+        let fresh1 = try SyncCrypto.seal(Data("same".utf8), accountKey: accountKey, app: "meetmouse", itemID: id)
+        let fresh2 = try SyncCrypto.seal(Data("same".utf8), accountKey: accountKey, app: "meetmouse", itemID: id)
+        check(fresh1 != fresh2 && fresh1.first == 1, "every seal gets a fresh nonce")
+        check((try? SyncCrypto.seal(Data(count: SyncCrypto.maxBlobBytes), accountKey: accountKey,
+                                    app: "meetmouse", itemID: id)) == nil, "blobs over 8 MB are refused")
+
+        let envelope = try SyncCrypto.makeEnvelope(accountKey: accountKey, recoveryKey: recovery,
+                                                   salt: salt, nonce: nonce)
+        check(envelope == SyncKeyEnvelope(v: 1, salt: "EBESExQVFhcYGRobHB0eHw", nonce: "oKGio6Slpqeoqaqr",
+                                          ciphertext: "vSQzcLh_zB7RYP9gDZGp6sIu1VSvGQ_oCw_BlxtFMUsDT8GuYMhN2EJv8rTq1mw6"),
+              "envelope matches WebCrypto", envelope.ciphertext)
+        check(try SyncCrypto.openEnvelope(envelope, recoveryKey: recovery) == accountKey,
+              "recovery key opens the envelope")
+        var wrongKey = recovery
+        wrongKey[0] ^= 1
+        do {
+            _ = try SyncCrypto.openEnvelope(envelope, recoveryKey: wrongKey)
+            check(false, "a wrong recovery key is refused")
+        } catch {
+            check(error as? SyncError == .wrongRecoveryKey, "a wrong recovery key is refused", "\(error)")
+        }
+        let json = try JSONEncoder().encode(envelope)
+        let keys = (try JSONSerialization.jsonObject(with: json) as? [String: Any])?.keys.sorted() ?? []
+        check(keys == ["ciphertext", "nonce", "salt", "v"], "envelope JSON is exactly what the Worker accepts")
+
+        // Recovery key text.
+        let shown = RecoveryKey.format(recovery)
+        check(shown.count == 39 && shown.split(separator: "-").count == 8, "recovery key shows as 8 groups of 4", shown)
+        check(RecoveryKey.parse(shown) == recovery, "recovery key round trips")
+        check(RecoveryKey.parse(shown.lowercased().replacingOccurrences(of: "-", with: " ")) == recovery,
+              "lowercase with spaces still parses")
+        let withLookalikes = shown.replacingOccurrences(of: "0", with: "O").replacingOccurrences(of: "1", with: "l")
+        check(RecoveryKey.parse(withLookalikes) == recovery, "O for 0 and l for 1 are forgiven")
+        check(RecoveryKey.parse(String(shown.dropLast())) == nil, "a short key is refused")
+        check(RecoveryKey.parse(shown + "U") == nil, "a stray character is refused")
+        for _ in 0..<50 {
+            let key = RecoveryKey.generate()
+            if RecoveryKey.parse(RecoveryKey.format(key)) != key { check(false, "random keys round trip"); break }
+        }
+
+        // Payload.
+        let payload = SyncMeetingPayload(fileName: "2026-01-02_10-00_demo-call.md",
+                                         markdown: "# MeetMouse Session — 2026-01-02_10-00\n**Title:** Demo call\n",
+                                         sidecar: "{}", chat: nil, title: "Demo call",
+                                         startedAt: Date(timeIntervalSince1970: 1_767_348_000),
+                                         durationMin: 12.5, participants: ["Alex Example"])
+        let decoded = try SyncMeetingPayload.decode(payload.encoded())
+        check(decoded == payload, "payload round trips")
+        var edited = payload
+        edited = SyncMeetingPayload(fileName: payload.fileName, markdown: payload.markdown + "\n## Notes\nMore",
+                                    sidecar: payload.sidecar)
+        check(edited.contentHash != payload.contentHash, "an edit changes the content hash")
+        check(SyncMeetingPayload.isSafeFileName("2026-01-02_10-00_demo.md"), "a session file name is safe")
+        for bad in ["../evil.md", "a/b.md", ".hidden.md", "notes.txt", ""] {
+            check(!SyncMeetingPayload.isSafeFileName(bad), "unsafe name refused: \(bad)")
+        }
+
+        // Ledger and retry queue.
+        var ledger = SyncLedger()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        check(ledger.noteContent(fileName: "a.md", hash: "h1"), "a new file is queued")
+        check(!ledger.isSynced("a.md"), "a queued file isn't synced yet")
+        ledger.noteContent(fileName: "a.md", hash: "h1")
+        check(ledger.queue.count == 1, "queueing twice keeps one job")
+        ledger.fail("a.md", now: now)
+        check(ledger.nextJob(now: now) == nil, "a failed job waits")
+        check(ledger.nextJob(now: now.addingTimeInterval(31))?.fileName == "a.md", "then retries after 30 s")
+        ledger.fail("a.md", now: now)
+        check(ledger.queue[0].attempts == 2 && ledger.queue[0].notBefore == now.addingTimeInterval(60),
+              "the second failure waits a minute")
+        check(SyncLedger.backoff(attempts: 30) == 6 * 60 * 60, "backoff caps at 6 hours")
+        ledger.completeUpload("a.md", itemID: "ID-A", hash: "h1", version: 1)
+        check(ledger.isSynced("a.md") && ledger.queue.isEmpty, "an upload marks it synced")
+        check(!ledger.noteContent(fileName: "a.md", hash: "h1"), "unchanged content isn't sent again")
+        check(ledger.noteContent(fileName: "a.md", hash: "h2"), "changed content is sent again")
+        check(!ledger.isSynced("a.md", hash: "h2"), "until then it shows as not synced")
+        ledger.enqueue("a.md", .delete)
+        check(ledger.queue.count == 1 && ledger.queue[0].operation == .delete, "a delete replaces a pending upload")
+        ledger.completeDelete("a.md")
+        check(ledger.entries["a.md"] == nil && ledger.queue.isEmpty, "a delete forgets the file")
+        ledger.enqueue("never-uploaded.md", .delete)
+        check(ledger.queue.isEmpty, "deleting a file that was never uploaded sends nothing")
+        let roundTrip = try JSONDecoder().decode(SyncLedger.self, from: JSONEncoder().encode(ledger))
+        check(roundTrip == ledger, "ledger round trips on disk")
+
+        // Restore dedupe.
+        let restored = SyncMeetingPayload(fileName: "2026-01-02_10-00_demo.md",
+                                          markdown: "# MeetMouse Session — 2026-01-02_10-00\n**Imported-From:** granola:abc123\n\n## Transcript\n")
+        check(SyncRestore.decide(restored, existingFileNames: [], existingImportMarkers: [:]) == .write,
+              "a meeting this Mac lacks is written")
+        check(SyncRestore.decide(restored, existingFileNames: ["2026-01-02_10-00_demo.md"], existingImportMarkers: [:])
+                == .alreadyHere(fileName: "2026-01-02_10-00_demo.md"), "the same file name is not written twice")
+        check(SyncRestore.decide(restored, existingFileNames: [],
+                                 existingImportMarkers: ["granola:abc123": "2026-01-02_10-00_other.md"])
+                == .alreadyHere(fileName: "2026-01-02_10-00_other.md"),
+              "the same imported meeting under another name is not written twice")
+        let evil = SyncMeetingPayload(fileName: "../../Library/x.md", markdown: "x")
+        check(SyncRestore.decide(evil, existingFileNames: [], existingImportMarkers: [:]) == .unsafe,
+              "a path outside the folder is refused")
+
+        if failed {
+            print("SYNC GATE FAILED")
+            exit(1)
+        }
+        print("sync: all checks passed")
+    }
+}
