@@ -1,0 +1,691 @@
+import AppKit
+import CryptoKit
+import SwiftUI
+
+// Mouse+Rhino Sync on this Mac. Off by default; while off nothing here
+// touches the network. Sealing, the ledger and restore rules live in
+// Models/SyncCore.swift, the HTTP calls in Engine/SyncService.swift.
+
+/// Device-only Keychain items for Sync: the session token and the account
+/// key. Never synchronizable (iCloud Keychain would copy the key off the Mac).
+enum SyncKeychain {
+    private static let service = "com.coach.MeetingCoach.sync"
+    static let sessionAccount = "session"
+    static let accountKeyAccount = "account-key"
+
+    private static func query(_ account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service, kSecAttrAccount as String: account,
+         kSecAttrSynchronizable as String: false]
+    }
+
+    static func read(_ account: String) -> Data? {
+        var q = query(account)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess else { return nil }
+        return result as? Data
+    }
+
+    @discardableResult
+    static func save(_ data: Data, _ account: String) -> Bool {
+        let attributes: [String: Any] = [kSecValueData as String: data,
+                                         kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        let status = SecItemUpdate(query(account) as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            return SecItemAdd(query(account).merging(attributes) { _, new in new } as CFDictionary, nil) == errSecSuccess
+        }
+        return status == errSecSuccess
+    }
+
+    static func delete(_ account: String) {
+        SecItemDelete(query(account) as CFDictionary)
+    }
+}
+
+@MainActor @Observable
+final class SyncManager {
+    static let shared = SyncManager()
+
+    enum Stage: Equatable {
+        case off
+        case code
+        case subscribe
+        case enterRecoveryKey
+        case saveRecoveryKey(String)
+        case on
+    }
+
+    private(set) var stage: Stage = .off
+    private(set) var email = ""
+    private(set) var busy = false
+    private(set) var message: String?
+    private(set) var messageIsError = false
+    /// Uploads refused because Sync lapsed (reads still work for 30 days).
+    private(set) var paused = false
+    private(set) var lastSynced: Date?
+    private(set) var pendingCount = 0
+    /// Meetings whose current content is on the server (sidebar cloud icon).
+    private(set) var syncedFiles: Set<String> = []
+
+    static let enabledKey = "syncEnabled"
+    static let emailKey = "syncEmail"
+    nonisolated static let app = "meetmouse"
+    static let deviceName = Host.current().localizedName ?? "Mac"
+
+    private let service: SyncService
+    private var ledger: SyncLedger
+    private var verifier: String?
+    private var loop: Task<Void, Never>?
+    private var running = false
+    private var rerun = false
+    private var pollTask: Task<Void, Never>?
+
+    var isOn: Bool { stage == .on }
+
+    init(service: SyncService = SyncService()) {
+        self.service = service
+        ledger = Self.loadLedger()
+        email = UserDefaults.standard.string(forKey: Self.emailKey) ?? ""
+        refreshIndicators()
+
+        NotificationCenter.default.addObserver(
+            forName: TeamSpace.notesReady, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let path = note.userInfo?["path"] as? String else { return }
+            Task { @MainActor [weak self] in self?.meetingChanged(URL(fileURLWithPath: path)) }
+        }
+        NotificationCenter.default.addObserver(
+            forName: TranscriptStore.didDeleteMeeting, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let url = note.object as? URL else { return }
+            Task { @MainActor [weak self] in self?.meetingDeleted(url) }
+        }
+
+        if UserDefaults.standard.bool(forKey: Self.enabledKey),
+           SyncKeychain.read(SyncKeychain.sessionAccount) != nil,
+           SyncKeychain.read(SyncKeychain.accountKeyAccount) != nil {
+            stage = .on
+            startLoop()
+        } else if SyncKeychain.read(SyncKeychain.sessionAccount) != nil {
+            // Signed in but setup didn't finish (Checkout or the recovery
+            // key step): pick up where it stopped.
+            Task { await continueSetup() }
+        }
+    }
+
+    // MARK: Turning Sync on
+
+    func sendCode(to address: String) {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed.contains("@"), trimmed.contains(".") else {
+            return show("Type the email address you want to use for Sync.", error: true)
+        }
+        let verifier = SyncCrypto.base64URL(SyncCrypto.randomBytes(count: 32))
+        let challenge = SyncCrypto.base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
+        run {
+            try await self.service.startSignIn(email: trimmed, challenge: challenge)
+            self.verifier = verifier
+            self.email = trimmed
+            UserDefaults.standard.set(trimmed, forKey: Self.emailKey)
+            self.stage = .code
+            self.show("We emailed a 6-digit code to \(trimmed).")
+        }
+    }
+
+    func verify(code: String) {
+        let digits = code.filter(\.isNumber)
+        guard digits.count == 6 else { return show("Type the 6-digit code from the email.", error: true) }
+        run {
+            let token = try await self.service.verify(email: self.email, code: digits, deviceName: Self.deviceName)
+            SyncKeychain.save(Data(token.utf8), SyncKeychain.sessionAccount)
+            await self.continueSetup()
+        }
+    }
+
+    /// meetmouse://auth?grant=… from the sign-in email's link.
+    func handleAuthURL(_ url: URL) {
+        guard let grant = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "grant" })?.value,
+              let verifier else {
+            return show("That sign-in link is for another window. Type the 6-digit code instead.", error: true)
+        }
+        run {
+            let token = try await self.service.exchange(grant: grant, verifier: verifier, deviceName: Self.deviceName)
+            SyncKeychain.save(Data(token.utf8), SyncKeychain.sessionAccount)
+            self.verifier = nil
+            await self.continueSetup()
+        }
+    }
+
+    func useDifferentEmail() {
+        stopPolling()
+        if let token { Task { await service.logout(token: token) } }
+        SyncKeychain.delete(SyncKeychain.sessionAccount)
+        stage = .off
+        message = nil
+    }
+
+    func openCheckout() {
+        guard let token else { return useDifferentEmail() }
+        run {
+            NSWorkspace.shared.open(try await self.service.checkoutURL(token: token))
+            guard self.stage == .subscribe else { return }   // Manage: the billing page
+            self.show("Finish in your browser. This page moves on by itself once Sync is active.")
+            self.pollForSubscription()
+        }
+    }
+
+    func checkSubscription() {
+        run { await self.continueSetup() }
+    }
+
+    func enterRecoveryKey(_ text: String) {
+        guard let recovery = RecoveryKey.parse(text) else {
+            return show("That isn't a recovery key. It's 32 letters and numbers in groups of 4.", error: true)
+        }
+        guard let token else { return useDifferentEmail() }
+        run {
+            guard let envelope = try await self.service.keyEnvelope(token: token) else {
+                await self.continueSetup()
+                return
+            }
+            do {
+                let key = try SyncCrypto.openEnvelope(envelope, recoveryKey: recovery)
+                SyncKeychain.save(key, SyncKeychain.accountKeyAccount)
+                self.turnOn()
+                self.show("Sync is on. Your meetings from your other Mac are coming down now.")
+            } catch {
+                self.show("That recovery key doesn't match this account. Check it and try again.", error: true)
+            }
+        }
+    }
+
+    func recoveryKeySaved() {
+        turnOn()
+        show("Sync is on. Your meetings upload in the background.")
+    }
+
+    /// Lost recovery key: wipe the envelope and every synced meeting, then
+    /// set up fresh from this Mac. Meetings on this Mac are untouched.
+    func startOver() {
+        guard let token else { return useDifferentEmail() }
+        run {
+            try await self.service.deleteEverything(token: token)
+            SyncKeychain.delete(SyncKeychain.accountKeyAccount)
+            self.ledger = SyncLedger()
+            self.saveLedger()
+            await self.continueSetup()
+        }
+    }
+
+    /// Where setup goes next, from the server's view of the account.
+    private func continueSetup() async {
+        guard let token else { stage = .off; return }
+        do {
+            let me = try await service.me(token: token)
+            email = me.email
+            guard me.entitled else {
+                if stage != .subscribe { stage = .subscribe }
+                return
+            }
+            stopPolling()
+            let envelope = try await service.keyEnvelope(token: token)
+            let localKey = SyncKeychain.read(SyncKeychain.accountKeyAccount)
+            switch (envelope, localKey) {
+            case (.some, .some):
+                // This Mac already holds the key (turned Sync off and on).
+                turnOn()
+            case (.some, .none):
+                stage = .enterRecoveryKey
+            case (.none, _):
+                // First Mac on this account, or after Start over. A key left
+                // in Keychain can't be wrapped again without its old
+                // recovery key, so start a new one.
+                let accountKey = SyncCrypto.randomBytes(count: 32)
+                let recovery = RecoveryKey.generate()
+                let sealed = try SyncCrypto.makeEnvelope(accountKey: accountKey, recoveryKey: recovery)
+                do {
+                    try await service.putKeyEnvelope(sealed, token: token)
+                } catch SyncService.Failure.conflict {
+                    stage = .enterRecoveryKey
+                    return
+                }
+                SyncKeychain.save(accountKey, SyncKeychain.accountKeyAccount)
+                ledger = SyncLedger()
+                saveLedger()
+                stage = .saveRecoveryKey(RecoveryKey.format(recovery))
+            }
+        } catch SyncService.Failure.signedOut {
+            SyncKeychain.delete(SyncKeychain.sessionAccount)
+            stage = .off
+            show("Your sign-in expired. Type your email to sign in again.", error: true)
+        } catch {
+            show(Self.describe(error), error: true)
+        }
+    }
+
+    private func pollForSubscription() {
+        stopPolling()
+        pollTask = Task { [weak self] in
+            for _ in 0..<120 {   // 10 minutes
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, let self, self.stage == .subscribe else { return }
+                await self.continueSetup()
+            }
+        }
+    }
+
+    private func stopPolling() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
+    private func turnOn() {
+        UserDefaults.standard.set(true, forKey: Self.enabledKey)
+        stage = .on
+        paused = false
+        startLoop()
+    }
+
+    /// Stops all uploads and downloads. Meetings on this Mac and on the
+    /// server stay; the key stays in Keychain so turning on again is quick.
+    func turnOff() {
+        UserDefaults.standard.set(false, forKey: Self.enabledKey)
+        loop?.cancel()
+        loop = nil
+        stopPolling()
+        if let token { Task { await service.logout(token: token) } }
+        SyncKeychain.delete(SyncKeychain.sessionAccount)
+        stage = .off
+        syncedFiles = []
+        show("Sync is off. Nothing leaves this Mac.")
+    }
+
+    // MARK: The sync loop
+
+    private var token: String? {
+        SyncKeychain.read(SyncKeychain.sessionAccount).flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    private var accountKey: Data? { SyncKeychain.read(SyncKeychain.accountKeyAccount) }
+
+    private func startLoop() {
+        loop?.cancel()
+        loop = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.syncNow()
+                try? await Task.sleep(for: .seconds(5 * 60))
+            }
+        }
+    }
+
+    func syncNow() async {
+        guard stage == .on else { return }
+        if running { rerun = true; return }
+        running = true
+        defer { running = false }
+        repeat {
+            rerun = false
+            await scan()
+            await pull()
+            await drainQueue()
+        } while rerun && stage == .on
+        refreshIndicators()
+    }
+
+    /// A meeting's notes were written: upload it now.
+    func meetingChanged(_ url: URL) {
+        guard stage == .on else { return }
+        Task { await syncNow() }
+    }
+
+    func meetingDeleted(_ url: URL) {
+        guard stage == .on else { return }
+        ledger.enqueue(url.lastPathComponent, .delete)
+        saveLedger()
+        Task { await syncNow() }
+    }
+
+    /// Queues every session file whose content differs from what was sent:
+    /// the backfill of older meetings, and edits or notes written later.
+    private func scan() async {
+        let dir = AppSupport.sessionsDir
+        let hashes = await Task.detached { Self.contentHashes(in: dir) }.value
+        for (fileName, hash) in hashes { ledger.noteContent(fileName: fileName, hash: hash) }
+        saveLedger()
+    }
+
+    private func drainQueue() async {
+        guard let token, let accountKey else { return }
+        let dir = AppSupport.sessionsDir
+        while stage == .on, !paused, let job = ledger.nextJob(now: Date()) {
+            let itemID = ledger.entries[job.fileName]?.itemID
+                ?? SyncCrypto.itemID(accountKey: accountKey, app: Self.app, fileName: job.fileName)
+            do {
+                switch job.operation {
+                case .upload:
+                    let file = dir.appendingPathComponent(job.fileName)
+                    guard let prepared = try await Task.detached(operation: {
+                        try Self.sealedMeeting(at: file, accountKey: accountKey, itemID: itemID)
+                    }).value else {
+                        ledger.drop(job.fileName)   // gone or unreadable
+                        continue
+                    }
+                    let result = try await service.putItem(prepared.blob, itemID: itemID, token: token)
+                    ledger.completeUpload(job.fileName, itemID: itemID, hash: prepared.hash, version: result.version)
+                case .delete:
+                    try await service.deleteItem(itemID: itemID, token: token)
+                    ledger.completeDelete(job.fileName)
+                }
+                lastSynced = Date()
+            } catch SyncService.Failure.needsSubscription {
+                paused = true
+            } catch SyncService.Failure.signedOut {
+                stage = .off
+                UserDefaults.standard.set(false, forKey: Self.enabledKey)
+                SyncKeychain.delete(SyncKeychain.sessionAccount)
+                show("Sync signed out. Type your email to sign in again.", error: true)
+            } catch SyncError.tooLarge {
+                ledger.drop(job.fileName)
+            } catch {
+                ledger.fail(job.fileName, now: Date())
+            }
+            saveLedger()
+            refreshIndicators()
+        }
+    }
+
+    /// Downloads meetings this Mac doesn't have (restore on a new Mac, and
+    /// meetings recorded on another Mac). Never deletes or overwrites a
+    /// local file.
+    private func pull() async {
+        guard let token, let accountKey else { return }
+        let dir = AppSupport.sessionsDir
+        do {
+            while stage == .on {
+                let page = try await service.changes(since: ledger.cursor, token: token)
+                paused = !page.writable
+                let known = ledger.knownItemIDs
+                for change in page.items where !change.deleted && !known.contains(change.id) {
+                    guard let blob = try await service.getItem(itemID: change.id, token: token) else { continue }
+                    let restored = try? await Task.detached {
+                        try Self.restore(blob, itemID: change.id, accountKey: accountKey, into: dir)
+                    }.value
+                    if let restored {
+                        ledger.entries[restored.fileName] = .init(itemID: change.id, hash: restored.hash,
+                                                                  version: change.version)
+                    }
+                }
+                ledger.cursor = page.cursor
+                saveLedger()
+                if !page.more { break }
+            }
+        } catch SyncService.Failure.needsSubscription {
+            paused = true
+        } catch {
+            // Offline or a server hiccup: the next pass picks up from the cursor.
+        }
+    }
+
+    private func refreshIndicators() {
+        guard stage == .on else { syncedFiles = []; pendingCount = 0; return }
+        let queued = Set(ledger.queue.map(\.fileName))
+        syncedFiles = Set(ledger.entries.keys).subtracting(queued)
+        pendingCount = ledger.queue.filter { $0.operation == .upload }.count
+    }
+
+    func isSynced(_ url: URL) -> Bool { syncedFiles.contains(url.lastPathComponent) }
+
+    // MARK: File work (off the main actor)
+
+    nonisolated static func payload(for file: URL) -> SyncMeetingPayload? {
+        guard let markdown = try? String(contentsOf: file, encoding: .utf8) else { return nil }
+        let stem = file.deletingPathExtension()
+        let meta = TranscriptStore.metadataByParsing(file)
+        return SyncMeetingPayload(
+            fileName: file.lastPathComponent, markdown: markdown,
+            sidecar: try? String(contentsOf: stem.appendingPathExtension("json"), encoding: .utf8),
+            chat: try? String(contentsOf: stem.appendingPathExtension("chat.json"), encoding: .utf8),
+            title: meta?.title, startedAt: meta?.startedAt, durationMin: meta?.durationMin,
+            participants: meta?.participants)
+    }
+
+    nonisolated static func contentHashes(in dir: URL) -> [(String, String)] {
+        TranscriptSearch.sessionFiles(in: dir).compactMap { file in
+            payload(for: file).map { (file.lastPathComponent, $0.contentHash) }
+        }
+    }
+
+    struct Sealed: Sendable { let blob: Data; let hash: String }
+
+    nonisolated static func sealedMeeting(at file: URL, accountKey: Data, itemID: String) throws -> Sealed? {
+        guard let payload = payload(for: file) else { return nil }
+        let blob = try SyncCrypto.seal(payload.encoded(), accountKey: accountKey, app: app, itemID: itemID)
+        return Sealed(blob: blob, hash: payload.contentHash)
+    }
+
+    struct Restored: Sendable { let fileName: String; let hash: String }
+
+    /// Opens one downloaded meeting and writes it as an ordinary session
+    /// file, unless this Mac already has it.
+    nonisolated static func restore(_ blob: Data, itemID: String, accountKey: Data,
+                                    into dir: URL) throws -> Restored? {
+        let payload = try SyncMeetingPayload.decode(
+            SyncCrypto.open(blob, accountKey: accountKey, app: app, itemID: itemID))
+        let existing = Set(TranscriptSearch.sessionFiles(in: dir).map(\.lastPathComponent))
+        let markers = GranolaImporter.existingImportMarkers(in: dir).mapValues(\.lastPathComponent)
+        switch SyncRestore.decide(payload, existingFileNames: existing, existingImportMarkers: markers) {
+        case .unsafe:
+            return nil
+        case .alreadyHere(let fileName):
+            // Remember it under the local name so it isn't fetched again;
+            // the hash is the remote one, so a differing local copy uploads.
+            return Restored(fileName: fileName, hash: payload.contentHash)
+        case .write:
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = dir.appendingPathComponent(payload.fileName)
+            try payload.markdown.write(to: file, atomically: true, encoding: .utf8)
+            if let chat = payload.chat {
+                try? chat.write(to: file.deletingPathExtension().appendingPathExtension("chat.json"),
+                                atomically: true, encoding: .utf8)
+            }
+            // Index it like any meeting, then keep the original sidecar.
+            if let meta = TranscriptStore.metadataByParsing(file) { TranscriptStore.record(meta, for: file) }
+            if let sidecar = payload.sidecar {
+                try? sidecar.write(to: file.deletingPathExtension().appendingPathExtension("json"),
+                                   atomically: true, encoding: .utf8)
+            }
+            return Restored(fileName: payload.fileName, hash: payload.contentHash)
+        }
+    }
+
+    // MARK: Ledger on disk
+
+    private static var ledgerURL: URL { AppSupport.root.appendingPathComponent("sync-ledger.json") }
+
+    private static func loadLedger() -> SyncLedger {
+        guard let data = try? Data(contentsOf: ledgerURL),
+              let ledger = try? JSONDecoder().decode(SyncLedger.self, from: data) else { return SyncLedger() }
+        return ledger
+    }
+
+    private func saveLedger() {
+        guard let data = try? JSONEncoder().encode(ledger) else { return }
+        try? FileManager.default.createDirectory(at: AppSupport.root, withIntermediateDirectories: true)
+        try? data.write(to: Self.ledgerURL, options: .atomic)
+    }
+
+    // MARK: Messages
+
+    private func run(_ work: @escaping @MainActor () async throws -> Void) {
+        busy = true
+        message = nil
+        Task { @MainActor in
+            defer { busy = false }
+            do { try await work() } catch { show(Self.describe(error), error: true) }
+        }
+    }
+
+    private func show(_ text: String, error: Bool = false) {
+        message = text
+        messageIsError = error
+    }
+
+    static func describe(_ error: Error) -> String {
+        switch error {
+        case SyncService.Failure.signedOut: return "That code didn't work or has expired. Send a new one."
+        case SyncService.Failure.needsSubscription: return "Sync needs an active subscription."
+        case SyncService.Failure.server(_, let message?): return message
+        case SyncService.Failure.server(let status, nil): return "The Sync server answered \(status). Try again in a minute."
+        case let error as URLError where error.code == .notConnectedToInternet: return "You're offline. Try again when you're connected."
+        default: return "Something went wrong: \(error.localizedDescription)"
+        }
+    }
+}
+
+// MARK: - Settings → Sync
+
+struct SyncSettingsView: View {
+    var body: some View {
+        Form { SyncSettingsSection() }
+            .formStyle(.grouped)
+    }
+}
+
+struct SyncSettingsSection: View {
+    @State private var sync = SyncManager.shared
+    @State private var emailText = SyncManager.shared.email
+    @State private var code = ""
+    @State private var recovery = ""
+    @State private var savedKey = false
+    @State private var confirmingStartOver = false
+    @State private var confirmingOff = false
+
+    var body: some View {
+        switch sync.stage {
+        case .off:
+            Section("Mouse+Rhino Sync") {
+                Text("Back up your meetings and read them on any Mac or the web. Encrypted on this Mac first: we store only scrambled data we can't read. $5/month after a 14-day free trial, and it covers Rhino too.")
+                    .font(.caption).foregroundStyle(.secondary)
+                // Prompts on every field: an empty field in a grouped form draws nothing.
+                TextField("Email", text: $emailText, prompt: Text("you@example.com"))
+                    .textContentType(.emailAddress)
+                    .onSubmit { sync.sendCode(to: emailText) }
+                Button("Turn on Sync") { sync.sendCode(to: emailText) }
+                    .disabled(sync.busy)
+                statusLine
+            }
+        case .code:
+            Section("Check your email") {
+                LabeledContent("Email") { Text(sync.email) }
+                TextField("Code", text: $code, prompt: Text("6-digit code"))
+                    .onSubmit { sync.verify(code: code) }
+                Button("Continue") { sync.verify(code: code) }
+                    .disabled(sync.busy)
+                Button("Use a different email") { sync.useDifferentEmail() }
+                    .buttonStyle(.link)
+                statusLine
+            }
+        case .subscribe:
+            Section("Start your free trial") {
+                LabeledContent("Signed in as") { Text(sync.email) }
+                Text("Sync is $5/month after 14 days free. Cancel any time in the billing page.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Start free trial…") { sync.openCheckout() }
+                    .disabled(sync.busy)
+                Button("I've finished, check again") { sync.checkSubscription() }
+                    .disabled(sync.busy)
+                Button("Use a different email") { sync.useDifferentEmail() }
+                    .buttonStyle(.link)
+                statusLine
+            }
+        case .enterRecoveryKey:
+            Section("Enter your recovery key") {
+                Text("Sync is already set up on another Mac. Type the recovery key you saved then; it unlocks your meetings on this Mac.")
+                    .font(.caption).foregroundStyle(.secondary)
+                TextField("Recovery key", text: $recovery, prompt: Text("XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"))
+                    .font(.system(.body, design: .monospaced))
+                    .onSubmit { sync.enterRecoveryKey(recovery) }
+                Button("Unlock") { sync.enterRecoveryKey(recovery) }
+                    .disabled(sync.busy)
+                Button("Lost it? Start over…") { confirmingStartOver = true }
+                    .buttonStyle(.link)
+                    .confirmationDialog("Start over?", isPresented: $confirmingStartOver, titleVisibility: .visible) {
+                        Button("Delete synced meetings and start over", role: .destructive) { sync.startOver() }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("Without the recovery key nobody, including us, can read your synced meetings. Starting over deletes them from Sync and uploads this Mac's meetings fresh. Meetings saved on your Macs are not touched.")
+                    }
+                statusLine
+            }
+        case .saveRecoveryKey(let key):
+            Section("Save your recovery key") {
+                Text("You need this to read your meetings on another Mac or on the web. We can't show it again or reset it, because we never have it.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(key)
+                    .font(.system(.body, design: .monospaced))
+                    .textSelection(.enabled)
+                Button("Copy recovery key") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(key, forType: .string)
+                }
+                Toggle("I saved it somewhere safe, like a password manager", isOn: $savedKey)
+                Button("Done") { sync.recoveryKeySaved() }
+                    .disabled(!savedKey)
+            }
+        case .on:
+            Section("Mouse+Rhino Sync") {
+                LabeledContent("Account") { Text(sync.email) }
+                LabeledContent("Status") { Text(statusText) }
+                HStack {
+                    Button("Sync now") { Task { await sync.syncNow() } }
+                    Button("Manage subscription…") { sync.openCheckout() }
+                    Spacer()
+                    Button("Turn off…") { confirmingOff = true }
+                }
+                .confirmationDialog("Turn off Sync?", isPresented: $confirmingOff, titleVisibility: .visible) {
+                    Button("Turn off Sync") { sync.turnOff() }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("This Mac stops uploading and downloading. Meetings already synced stay in your account.")
+                }
+                statusLine
+                Text("Each meeting (notes, AI review, transcript) is encrypted on this Mac and uploaded when it ends; older meetings upload in the background. A cloud icon in the sidebar means a meeting is synced. Deleting a meeting here deletes it from Sync too.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var statusText: String {
+        if sync.paused { return "Paused: subscription ended (your synced meetings stay readable for 30 days)" }
+        if sync.pendingCount > 0 { return "Uploading \(sync.pendingCount) meeting\(sync.pendingCount == 1 ? "" : "s")…" }
+        if let last = sync.lastSynced { return "Up to date, \(last.formatted(.relative(presentation: .named)))" }
+        return "Up to date"
+    }
+
+    @ViewBuilder private var statusLine: some View {
+        if let message = sync.message {
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(sync.messageIsError ? .red : .secondary)
+        }
+    }
+}
+
+/// The small cloud next to a synced meeting in the sidebar.
+struct SyncedBadge: View {
+    let url: URL
+    @State private var sync = SyncManager.shared
+
+    var body: some View {
+        if sync.isOn && sync.isSynced(url) {
+            Image(systemName: "checkmark.icloud")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .help("Synced")
+                .accessibilityLabel("Synced")
+        }
+    }
+}

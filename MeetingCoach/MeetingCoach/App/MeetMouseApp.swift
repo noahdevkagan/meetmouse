@@ -56,6 +56,7 @@ struct MeetMouseApp: App {
         // before the free tier (paid-only era) are unlocked for good.
         FreeTier.shared.bootstrap()
         _ = TeamSpace.shared   // starts listening for finished notes (team sharing)
+        _ = SyncManager.shared // Sync: idle (no network) unless the user turned it on
 
         let badge = UpdateBadgeModel()
         _updateBadge = StateObject(wrappedValue: badge)
@@ -195,6 +196,9 @@ struct MeetMouseApp: App {
                 TeamSettingsView()
                     .tabItem { Label("Team", systemImage: "person.2") }
                     .tag("team")
+                SyncSettingsView()
+                    .tabItem { Label("Sync", systemImage: "icloud") }
+                    .tag("sync")
                 ScrollView {
                     SessionTrendsView()
                         .padding()
@@ -631,6 +635,12 @@ final class UnlockURLDelegate: NSObject, NSApplicationDelegate {
                 if url.host == "team" {
                     NSApp.activate(ignoringOtherApps: true)
                     TeamSpace.shared.handleInvite(url)
+                    continue
+                }
+                // meetmouse://auth?grant=… from the Sync sign-in email's link.
+                if url.host == "auth" {
+                    NSApp.activate(ignoringOtherApps: true)
+                    SyncManager.shared.handleAuthURL(url)
                     continue
                 }
                 let hadTeamLicense = FreeTier.shared.hasTeamLicense
