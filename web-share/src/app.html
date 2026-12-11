@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="referrer" content="no-referrer">
+  <title>MeetMouse Sync</title>
+  <link rel="stylesheet" href="/app/assets/app-v1.css">
+  <script type="module" src="/app/assets/app-v1.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <a class="brand" href="/app" aria-label="MeetMouse Sync home"><span class="mark">M</span><span>MeetMouse</span></a>
+      <div class="account" id="account" hidden>
+        <span id="accountEmail" class="account-email"></span>
+        <button id="lockButton" class="ghost" type="button" hidden>Lock</button>
+        <button id="signOutButton" class="ghost" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner" role="status" hidden>
+      <span id="bannerText"></span>
+      <button id="bannerButton" class="link-button" type="button"></button>
+    </div>
+
+    <section id="loading" class="card state">
+      <span class="spinner" aria-hidden="true"></span>
+      <p>Loading…</p>
+    </section>
+
+    <section id="signIn" class="card state" hidden>
+      <h1>Your meetings, in any browser</h1>
+      <p>Sign in with the email you use for Sync in MeetMouse.</p>
+      <form id="emailForm" class="stack">
+        <label for="emailInput">Email</label>
+        <input id="emailInput" type="email" autocomplete="email" required placeholder="you@example.com">
+        <button class="primary" type="submit">Email me a code</button>
+      </form>
+      <form id="codeForm" class="stack" hidden>
+        <p>We sent a 6-digit code to <strong id="codeEmail"></strong>.</p>
+        <label for="codeInput">Code</label>
+        <input id="codeInput" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" required placeholder="123456">
+        <button class="primary" type="submit">Sign in</button>
+        <button id="differentEmail" class="link-button" type="button">Use a different email</button>
+      </form>
+      <p id="signInStatus" class="status" role="status" aria-live="polite"></p>
+    </section>
+
+    <section id="paywall" class="card state" hidden>
+      <h1>Start Mouse+Rhino Sync</h1>
+      <p>Read every meeting from any browser, phone included. Encrypted on your Mac first, so we can't read it.</p>
+      <p class="price"><strong>$5/month</strong> after a 14-day free trial. Covers MeetMouse and Rhino.</p>
+      <div class="row">
+        <button id="checkoutMonthly" class="primary" type="button">Start free trial</button>
+        <button id="checkoutAnnual" class="secondary" type="button">$48/year instead</button>
+      </div>
+      <p id="paywallStatus" class="status" role="status" aria-live="polite"></p>
+    </section>
+
+    <section id="unlock" class="card state" hidden>
+      <h1>Unlock your meetings</h1>
+      <p>Your meetings are encrypted with a key only your Macs have. Give this browser the key one of two ways:</p>
+      <ol class="steps">
+        <li><strong>From your Mac:</strong> in MeetMouse, open Settings → Sync and click <em>Open on the web</em>, or scan its QR code with your phone.</li>
+        <li><strong>Or type your recovery key</strong> (the one you saved when you turned on Sync):</li>
+      </ol>
+      <form id="recoveryForm" class="stack">
+        <label for="recoveryInput" class="visually-hidden">Recovery key</label>
+        <input id="recoveryInput" class="mono" autocomplete="off" autocapitalize="characters" spellcheck="false" required placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX">
+        <button class="primary" type="submit">Unlock</button>
+      </form>
+      <p id="unlockStatus" class="status" role="status" aria-live="polite"></p>
+      <p class="fine">The key stays in this browser and never reaches our server. Lock or sign out to remove it.</p>
+    </section>
+
+    <section id="list" hidden>
+      <div class="list-head">
+        <h1>Meetings</h1>
+        <label for="searchInput" class="visually-hidden">Search meetings</label>
+        <input id="searchInput" type="search" placeholder="Search titles, notes and transcripts" autocomplete="off">
+      </div>
+      <p id="listStatus" class="status" role="status" aria-live="polite"></p>
+      <ul id="meetings" class="meetings"></ul>
+    </section>
+
+    <article id="meeting" class="card note" hidden>
+      <header class="hero">
+        <div class="hero-row">
+          <a id="backLink" class="back" href="#">← All meetings</a>
+          <div class="tools">
+            <button id="copyButton" class="pill" type="button">Copy markdown</button>
+            <button id="downloadButton" class="pill" type="button">Download .md</button>
+          </div>
+        </div>
+        <h1 id="meetingTitle"></h1>
+        <p id="meetingMeta" class="meta"></p>
+        <p id="meetingStatus" class="status" role="status" aria-live="polite"></p>
+      </header>
+      <div id="meetingSections" class="sections"></div>
+    </article>
+
+    <p class="foot">Decrypted in this browser. MeetMouse stores only encrypted data and never receives your key.</p>
+  </main>
+</body>
+</html>

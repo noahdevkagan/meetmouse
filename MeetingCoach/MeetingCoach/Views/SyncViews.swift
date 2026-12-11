@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage.CIFilterBuiltins
 import CryptoKit
 import SwiftUI
 
@@ -367,6 +368,11 @@ final class SyncManager {
 
     private var accountKey: Data? { SyncKeychain.read(SyncKeychain.accountKeyAccount) }
 
+    /// meetmouse.com/app already unlocked (the items key in the fragment).
+    var webPairingURL: URL? {
+        accountKey.flatMap { SyncCrypto.webPairingURL(accountKey: $0, base: service.baseURL) }
+    }
+
     private func startLoop() {
         loop?.cancel()
         loop = Task { [weak self] in
@@ -708,6 +714,7 @@ struct SyncSettingsSection: View {
     @State private var savedKey = false
     @State private var confirmingStartOver = false
     @State private var confirmingOff = false
+    @State private var showingQR = false
 
     var body: some View {
         switch sync.stage {
@@ -797,9 +804,26 @@ struct SyncSettingsSection: View {
                 } message: {
                     Text("This Mac stops uploading and downloading. Meetings already synced stay in your account.")
                 }
+                HStack {
+                    Button("Open on the web") {
+                        if let url = sync.webPairingURL { NSWorkspace.shared.open(url) }
+                    }
+                    Button(showingQR ? "Hide QR code" : "Show QR code for your phone") { showingQR.toggle() }
+                }
+                if showingQR, let url = sync.webPairingURL {
+                    PairingQRCode(text: url.absoluteString)
+                        .frame(maxWidth: .infinity)
+                    Text("Scan with your phone's camera to read your meetings there. The code unlocks your synced meetings, so show it only to your own phone. It hides after a minute.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 statusLine
                 Text("Each meeting (notes, AI review, transcript) is encrypted on this Mac and uploaded when it ends; older meetings upload in the background. A cloud icon in the sidebar means a meeting is synced. Meetings you keep Private never sync, and making a synced meeting Private takes it out of Sync. Deleting a meeting here deletes it from Sync, not from your other Macs.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            .task(id: showingQR) {
+                guard showingQR else { return }
+                try? await Task.sleep(for: .seconds(60))
+                if !Task.isCancelled { showingQR = false }
             }
         }
     }
@@ -817,6 +841,34 @@ struct SyncSettingsSection: View {
                 .font(.caption)
                 .foregroundStyle(sync.messageIsError ? .red : .secondary)
         }
+    }
+}
+
+/// QR code for the web app's pairing link, drawn crisp at any size.
+struct PairingQRCode: View {
+    let text: String
+
+    var body: some View {
+        if let image = Self.image(for: text) {
+            Image(nsImage: image)
+                .interpolation(.none)
+                .resizable()
+                .frame(width: 180, height: 180)
+                .padding(8)
+                .background(Color.white)
+                .accessibilityLabel("QR code that opens your meetings on the web")
+        }
+    }
+
+    static func image(for text: String) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)) else { return nil }
+        let rep = NSCIImageRep(ciImage: output)
+        let image = NSImage(size: rep.size)
+        image.addRepresentation(rep)
+        return image
     }
 }
 

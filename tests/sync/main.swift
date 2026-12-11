@@ -23,6 +23,10 @@ struct SyncTests {
         let id = SyncCrypto.itemID(accountKey: accountKey, app: "meetmouse",
                                    fileName: "2026-01-02T10-00_demo.md")
         check(id == "5Xvq7xibLB8LR49xYwt24A", "item id matches WebCrypto", id)
+        // Same vectors as web-share/test/app.test.mjs (the web app's pairing link).
+        let pairing = SyncCrypto.webPairingURL(accountKey: accountKey, base: URL(string: "https://meetmouse.com/")!)
+        check(pairing?.absoluteString == "https://meetmouse.com/app#pair=7aH-bMMP_JwPySR1KUpMoMtE2rNNGxQpdZUtXd8h4zE",
+              "web pairing link carries the items key", pairing?.absoluteString ?? "nil")
         check(id.count == 22, "item id is 22 characters (the Worker's route shape)")
         check(SyncCrypto.itemID(accountKey: accountKey, app: "rhino", fileName: "2026-01-02T10-00_demo.md") != id,
               "the same file name in another app is another item")
@@ -69,6 +73,7 @@ struct SyncTests {
         // Recovery key text.
         let shown = RecoveryKey.format(recovery)
         check(shown.count == 39 && shown.split(separator: "-").count == 8, "recovery key shows as 8 groups of 4", shown)
+        check(shown == "CHJP-CSV8-D5N6-PV3D-DSQQ-0WBJ-EDT7-AXKQ", "recovery key text matches the web app's vector", shown)
         check(RecoveryKey.parse(shown) == recovery, "recovery key round trips")
         check(RecoveryKey.parse(shown.lowercased().replacingOccurrences(of: "-", with: " ")) == recovery,
               "lowercase with spaces still parses")

@@ -96,6 +96,13 @@ enum SyncCrypto {
         }
     }
 
+    /// Opens the web app already unlocked: the items key (not the account
+    /// key, so the browser can read items but not derive item IDs or open
+    /// the envelope) rides in the fragment, which browsers never send.
+    static func webPairingURL(accountKey: Data, base: URL) -> URL? {
+        URL(string: "app#pair=\(base64URL(itemsKey(accountKey: accountKey)))", relativeTo: base)?.absoluteURL
+    }
+
     static func base64URL(_ data: Data) -> String {
         data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")

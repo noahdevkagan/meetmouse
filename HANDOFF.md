@@ -5,6 +5,25 @@ Auto-injected into every Claude session in this repo (SessionStart hook in
 Keep it short: current state, outstanding work, and the prompt to start from.
 The durable "why" behind choices goes in `decisions.md`, not here.
 
+## Current state (2026-12-11): Mouse+Rhino Sync PR 3, web app (branch sync-web, draft, base sync-meetmouse)
+
+meetmouse.com/app: sign in by email code (HttpOnly cookie), unlock by Mac pairing link/QR or
+recovery key, meetings list newest first, client-side search, meeting page (notes, transcript,
+pre-call), copy/download markdown, paywall + 30-day lapsed read banner. Read-only.
+
+- Worker: `src/app.html`, `app.css`, `app.js.txt`, `app-core.js.txt`; routes in index.js
+  (`/app`, `/app/assets/*`), wrangler routes `meetmouse.com/app` + `/app/*`.
+- Server: verify `cookie:true` (same-origin), `/api/me.sync {read, write, read_until}`,
+  checkout `returnTo:"web"`, sign-in email wording for app "web".
+- Mac: Settings → Sync "Open on the web" + "Show QR code for your phone"
+  (`SyncCrypto.webPairingURL`, vector in tests/sync).
+- Tests: `npm test` (77 incl. test/app.test.mjs), tests/sync/run.sh, xcodebuild OK,
+  `NODE_PATH=~/sloth-main/node_modules node test/e2e-app.mjs` passes (screenshots in
+  web-share/screenshots/, gitignored).
+- Untested: real wrangler dev / production cookies on meetmouse.com, real Stripe checkout
+  return, scanning the QR with a real phone, Safari/iOS IndexedDB CryptoKey storage.
+- Next: PR 4 Rhino sync, PR 5 Teams.
+
 ## Current state (2026-12-11): Mouse+Rhino Sync PR 2, MeetMouse sync (branch sync-meetmouse, draft, base sync-accounts)
 
 Spec: https://claude.ai/artifact/VE1xvACFPrXFNuRhxDUY9U. Stacked on PR 1 (#95). Not deployed.
