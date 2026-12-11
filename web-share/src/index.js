@@ -9,6 +9,8 @@ import {
   appSumoUrl, landingHTML, latestDMG, recordReferralClick, referralCount, referralRoute, statusHTML,
 } from "./referrals.js";
 import { handleTeam, isTeamPagePath, sweepExpiredTeamNotes, teamRoute } from "./teams.js";
+import { handleAccounts, sweepExpiredAuth } from "./accounts.js";
+import { handleBilling } from "./billing.js";
 
 export { shareIDFromPath, sha256Base64URL, validateCreateBody } from "./core.js";
 
@@ -231,6 +233,31 @@ const teamReply = {
   empty: () => response(null, 204, { "Cache-Control": "no-store" }),
 };
 
+// Sign-in and billing pages: static HTML, inline style, no script; the only
+// form posts back to this origin.
+const accountPagePolicy = [
+  "default-src 'none'",
+  "style-src 'unsafe-inline'",
+  "base-uri 'none'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+].join("; ");
+
+const accountReply = {
+  ...teamReply,
+  empty: (headers = {}) => response(null, 204, { "Cache-Control": "no-store", ...headers }),
+  html: (body, status = 200, headers = {}) => response(body, status, {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": accountPagePolicy,
+    "Content-Type": "text/html; charset=utf-8",
+    ...headers,
+  }),
+  redirect: (location, status = 302, headers = {}) => new Response(null, {
+    status,
+    headers: { ...securityHeaders, Location: location, "Cache-Control": "no-store", ...headers },
+  }),
+};
+
 export default {
   async fetch(request, env) {
     try {
@@ -257,6 +284,10 @@ export default {
         const handled = await handleTeam(team, request, env, url, teamReply);
         if (handled) return handled;
       }
+      const account = await handleAccounts(request, env, url, accountReply);
+      if (account) return account;
+      const billing = await handleBilling(request, env, url, accountReply);
+      if (billing) return billing;
       // "Download free" buttons go through /get so new installs are
       // countable in Cloudflare analytics (Sparkle updates never hit it).
       if (request.method === "GET" && url.pathname === "/get") return redirect(await latestDMG());
@@ -284,5 +315,6 @@ export default {
         .run(),
     );
     context.waitUntil(sweepExpiredTeamNotes(env, now));
+    context.waitUntil(sweepExpiredAuth(env, now));
   },
 };
