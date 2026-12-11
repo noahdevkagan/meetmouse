@@ -87,6 +87,7 @@ jobs:
           bash tests/fireflies/run.sh
           bash tests/sharing/run.sh
           bash tests/team/run.sh
+          bash tests/sync/run.sh
           bash tests/freetier/run.sh
           bash tests/hygiene/run.sh
           bash tests/micsilence/run.sh

@@ -57,6 +57,7 @@ tests/session/.build
 tests/granola/.build/
 tests/fireflies/.build/
 tests/team/.build/
+tests/sync/.build/
 
 # Encrypted-sharing regression binaries
 tests/sharing/.build/

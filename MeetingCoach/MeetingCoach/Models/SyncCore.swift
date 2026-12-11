@@ -1,0 +1,327 @@
+import CryptoKit
+import Foundation
+
+// Mouse+Rhino Sync, the parts with no UI, network or Keychain: sealing,
+// the recovery key, the meeting payload, the upload ledger/retry queue and
+// restore dedupe. Pure so tests/sync can compile it on its own.
+//
+// Format (pinned by vectors shared with web-share/test/sync.test.mjs, and
+// chosen so the web app can open items with WebCrypto):
+//   items key  = HMAC-SHA256(accountKey, "meetmouse-sync-items-v1")
+//   item id    = base64url(HMAC-SHA256(accountKey, "meetmouse-sync-id-v1:<app>:<file>")[0..<16])
+//   blob       = 0x01 ‖ nonce(12) ‖ AES-GCM ciphertext ‖ tag(16),
+//                AAD "meetmouse-sync-v1:<app>:<item id>"
+//   wrap key   = HKDF-SHA256(recoveryKey, salt(16), "meetmouse-sync-recovery-v1")
+//   envelope   = {v:1, salt, nonce, ciphertext}: the account key sealed with
+//                the wrap key, AAD "meetmouse-sync-envelope-v1"
+
+enum SyncError: Error, Equatable {
+    case badBlob
+    case badEnvelope
+    case wrongRecoveryKey
+    case tooLarge
+}
+
+enum SyncCrypto {
+    static let blobVersion: UInt8 = 1
+    static let maxBlobBytes = 8 * 1024 * 1024
+
+    static func randomBytes(count: Int) -> Data {
+        var generator = SystemRandomNumberGenerator()
+        return Data((0..<count).map { _ in UInt8.random(in: .min ... .max, using: &generator) })
+    }
+
+    static func hmac(_ key: Data, _ label: String) -> Data {
+        Data(HMAC<SHA256>.authenticationCode(for: Data(label.utf8), using: SymmetricKey(data: key)))
+    }
+
+    static func itemsKey(accountKey: Data) -> Data {
+        hmac(accountKey, "meetmouse-sync-items-v1")
+    }
+
+    /// Stable per account, app and file name, and says nothing about either.
+    static func itemID(accountKey: Data, app: String, fileName: String) -> String {
+        base64URL(hmac(accountKey, "meetmouse-sync-id-v1:\(app):\(fileName)").prefix(16))
+    }
+
+    static func seal(_ plaintext: Data, accountKey: Data, app: String, itemID: String,
+                     nonce: AES.GCM.Nonce = AES.GCM.Nonce()) throws -> Data {
+        let box = try AES.GCM.seal(plaintext, using: SymmetricKey(data: itemsKey(accountKey: accountKey)),
+                                   nonce: nonce, authenticating: Data("meetmouse-sync-v1:\(app):\(itemID)".utf8))
+        let blob = Data([blobVersion]) + Data(nonce) + box.ciphertext + box.tag
+        guard blob.count <= maxBlobBytes else { throw SyncError.tooLarge }
+        return blob
+    }
+
+    static func open(_ blob: Data, accountKey: Data, app: String, itemID: String) throws -> Data {
+        let bytes = Data(blob)
+        guard bytes.count >= 1 + 12 + 16, bytes.first == blobVersion else { throw SyncError.badBlob }
+        do {
+            let box = try AES.GCM.SealedBox(combined: bytes.dropFirst())
+            return try AES.GCM.open(box, using: SymmetricKey(data: itemsKey(accountKey: accountKey)),
+                                    authenticating: Data("meetmouse-sync-v1:\(app):\(itemID)".utf8))
+        } catch {
+            throw SyncError.badBlob
+        }
+    }
+
+    static func wrapKey(recoveryKey: Data, salt: Data) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: recoveryKey), salt: salt,
+                               info: Data("meetmouse-sync-recovery-v1".utf8), outputByteCount: 32)
+    }
+
+    static func makeEnvelope(accountKey: Data, recoveryKey: Data,
+                             salt: Data = randomBytes(count: 16),
+                             nonce: AES.GCM.Nonce = AES.GCM.Nonce()) throws -> SyncKeyEnvelope {
+        let box = try AES.GCM.seal(accountKey, using: wrapKey(recoveryKey: recoveryKey, salt: salt),
+                                   nonce: nonce, authenticating: Data("meetmouse-sync-envelope-v1".utf8))
+        return SyncKeyEnvelope(v: 1, salt: base64URL(salt), nonce: base64URL(Data(nonce)),
+                               ciphertext: base64URL(box.ciphertext + box.tag))
+    }
+
+    static func openEnvelope(_ envelope: SyncKeyEnvelope, recoveryKey: Data) throws -> Data {
+        guard envelope.v == 1, let salt = dataFromBase64URL(envelope.salt),
+              let nonce = dataFromBase64URL(envelope.nonce),
+              let sealed = dataFromBase64URL(envelope.ciphertext) else { throw SyncError.badEnvelope }
+        do {
+            let box = try AES.GCM.SealedBox(combined: nonce + sealed)
+            let key = try AES.GCM.open(box, using: wrapKey(recoveryKey: recoveryKey, salt: salt),
+                                       authenticating: Data("meetmouse-sync-envelope-v1".utf8))
+            guard key.count == 32 else { throw SyncError.badEnvelope }
+            return key
+        } catch let error as SyncError {
+            throw error
+        } catch {
+            throw SyncError.wrongRecoveryKey
+        }
+    }
+
+    static func base64URL(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    static func dataFromBase64URL(_ value: String) -> Data? {
+        var text = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while text.count % 4 != 0 { text += "=" }
+        return Data(base64Encoded: text)
+    }
+
+    static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+struct SyncKeyEnvelope: Codable, Equatable, Sendable {
+    let v: Int
+    let salt: String
+    let nonce: String
+    let ciphertext: String
+}
+
+/// 20 random bytes shown as 8 groups of 4 Crockford base32 characters
+/// (no I, L, O or U), e.g. "7K2M-...". Typing is forgiving: case, spaces,
+/// dashes, O for 0 and I/L for 1 are all accepted.
+enum RecoveryKey {
+    static let byteCount = 20
+    private static let alphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+
+    static func generate() -> Data { SyncCrypto.randomBytes(count: byteCount) }
+
+    static func format(_ key: Data) -> String {
+        var bits = 0, value = 0
+        var out: [Character] = []
+        for byte in key {
+            value = (value << 8) | Int(byte)
+            bits += 8
+            while bits >= 5 {
+                out.append(alphabet[(value >> (bits - 5)) & 31])
+                bits -= 5
+            }
+        }
+        if bits > 0 { out.append(alphabet[(value << (5 - bits)) & 31]) }
+        return stride(from: 0, to: out.count, by: 4)
+            .map { String(out[$0..<min($0 + 4, out.count)]) }
+            .joined(separator: "-")
+    }
+
+    static func parse(_ text: String) -> Data? {
+        var bits = 0, value = 0
+        var bytes: [UInt8] = []
+        for raw in text.uppercased() {
+            if raw == " " || raw == "-" || raw == "\n" || raw == "\t" { continue }
+            let char: Character = raw == "O" ? "0" : (raw == "I" || raw == "L") ? "1" : raw
+            guard let index = alphabet.firstIndex(of: char) else { return nil }
+            value = ((value << 5) | index) & 0xFFFF
+            bits += 5
+            if bits >= 8 {
+                bytes.append(UInt8((value >> (bits - 8)) & 0xFF))
+                bits -= 8
+            }
+        }
+        return bytes.count == byteCount ? Data(bytes) : nil
+    }
+}
+
+/// What one synced meeting carries: the session file verbatim (notes, AI
+/// review and transcript all live in the .md), its sidecar and chat, plus
+/// the few fields a list view needs without parsing markdown.
+struct SyncMeetingPayload: Codable, Equatable, Sendable {
+    var schemaVersion = 1
+    var kind = "meeting"
+    let fileName: String
+    let markdown: String
+    var sidecar: String?
+    var chat: String?
+    var title: String?
+    var startedAt: Date?
+    var durationMin: Double?
+    var participants: [String]?
+
+    /// Changes whenever the content that matters changes, so an edit or
+    /// notes generated later upload a new version.
+    var contentHash: String {
+        SyncCrypto.sha256Hex(Data((markdown + "\u{0}" + (chat ?? "")).utf8))
+    }
+
+    func encoded() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(self)
+    }
+
+    static func decode(_ data: Data) throws -> SyncMeetingPayload {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(SyncMeetingPayload.self, from: data)
+    }
+
+    /// Only plain session file names may be restored: no paths, no hidden
+    /// files, the extension the app writes.
+    static func isSafeFileName(_ name: String) -> Bool {
+        !name.isEmpty && name.count <= 255 && !name.hasPrefix(".")
+            && !name.contains("/") && !name.contains("\\") && !name.contains("\u{0}")
+            && name.hasSuffix(".md")
+    }
+}
+
+/// What this Mac has uploaded, what still has to go, and the change cursor.
+/// Lives in one JSON file in Application Support.
+struct SyncLedger: Codable, Equatable, Sendable {
+    struct Entry: Codable, Equatable, Sendable {
+        var itemID: String
+        var hash: String
+        var version: Int?
+    }
+
+    enum Operation: String, Codable, Sendable { case upload, delete }
+
+    struct Job: Codable, Equatable, Sendable {
+        var fileName: String
+        var operation: Operation
+        var attempts = 0
+        var notBefore: Date = .distantPast
+    }
+
+    /// File name → what the server holds for it.
+    var entries: [String: Entry] = [:]
+    var queue: [Job] = []
+    /// Last change seq seen from the server (for restore).
+    var cursor = 0
+
+    static let maxAttempts = 12
+
+    /// True when the file is on the server as it is now.
+    func isSynced(_ fileName: String, hash: String? = nil) -> Bool {
+        guard let entry = entries[fileName] else { return false }
+        if let hash, entry.hash != hash { return false }
+        return !queue.contains { $0.fileName == fileName }
+    }
+
+    /// Queue an upload when the content differs from what was sent.
+    @discardableResult
+    mutating func noteContent(fileName: String, hash: String) -> Bool {
+        if entries[fileName]?.hash == hash { return false }
+        enqueue(fileName, .upload)
+        return true
+    }
+
+    mutating func enqueue(_ fileName: String, _ operation: Operation) {
+        queue.removeAll { $0.fileName == fileName }
+        if operation == .delete && entries[fileName] == nil { return }
+        queue.append(Job(fileName: fileName, operation: operation))
+    }
+
+    func nextJob(now: Date) -> Job? {
+        queue.first { $0.notBefore <= now }
+    }
+
+    mutating func completeUpload(_ fileName: String, itemID: String, hash: String, version: Int?) {
+        entries[fileName] = Entry(itemID: itemID, hash: hash, version: version)
+        queue.removeAll { $0.fileName == fileName && $0.operation == .upload }
+    }
+
+    mutating func completeDelete(_ fileName: String) {
+        entries[fileName] = nil
+        queue.removeAll { $0.fileName == fileName && $0.operation == .delete }
+    }
+
+    /// Drops a job for good (the file is gone, or it can never upload).
+    mutating func drop(_ fileName: String) {
+        queue.removeAll { $0.fileName == fileName }
+    }
+
+    /// Backs the job off: 30 s, 1 min, 2 min … capped at 6 h. After
+    /// `maxAttempts` it waits the full 6 h each time rather than giving up,
+    /// so a long outage still ends with everything uploaded.
+    mutating func fail(_ fileName: String, now: Date) {
+        guard let index = queue.firstIndex(where: { $0.fileName == fileName }) else { return }
+        var job = queue.remove(at: index)
+        job.attempts += 1
+        job.notBefore = now.addingTimeInterval(Self.backoff(attempts: job.attempts))
+        queue.append(job)
+    }
+
+    static func backoff(attempts: Int) -> TimeInterval {
+        min(30 * pow(2, Double(max(0, attempts - 1))), 6 * 60 * 60)
+    }
+
+    var knownItemIDs: Set<String> { Set(entries.values.map(\.itemID)) }
+}
+
+/// Restore on a new Mac: which remote items to fetch, and whether a fetched
+/// meeting should be written or is already here.
+enum SyncRestore {
+    enum Decision: Equatable {
+        case write
+        /// Already on this Mac (same file name, or the same imported
+        /// meeting under another name): remember it, don't write.
+        case alreadyHere(fileName: String)
+        case unsafe
+    }
+
+    static func decide(_ payload: SyncMeetingPayload, existingFileNames: Set<String>,
+                       existingImportMarkers: [String: String]) -> Decision {
+        guard SyncMeetingPayload.isSafeFileName(payload.fileName) else { return .unsafe }
+        if existingFileNames.contains(payload.fileName) { return .alreadyHere(fileName: payload.fileName) }
+        if let marker = importMarker(in: payload.markdown), let local = existingImportMarkers[marker] {
+            return .alreadyHere(fileName: local)
+        }
+        return .write
+    }
+
+    /// The `**Imported-From:**` marker in a session's header, if any: a
+    /// Granola or Fireflies meeting imported on both Macs is one meeting.
+    static func importMarker(in markdown: String) -> String? {
+        for line in markdown.components(separatedBy: .newlines).prefix(12) {
+            if line.hasPrefix("**Imported-From:**") {
+                return line.dropFirst("**Imported-From:**".count).trimmingCharacters(in: .whitespaces)
+            }
+            if line.hasPrefix("## ") { break }
+        }
+        return nil
+    }
+}
