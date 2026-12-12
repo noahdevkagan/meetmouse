@@ -127,11 +127,10 @@ final class TeamSpace {
         return name.isEmpty ? NSUserName() : name
     }
 
-    /// A team license ($40 once, unlimited seats) is bought by one person:
-    /// their team code lets this Mac create the team, members unlock by joining.
-    var canCreateTeam: Bool { FreeTier.shared.hasTeamLicense }
-
-    static let buyURL = URL(string: "https://meetmouse.com/team")!
+    /// Teams are part of Sync: a Sync account creates the team, members
+    /// join by link. A team license bought before Sync ($40 once, no longer
+    /// sold) still creates one without Sync.
+    var canCreateTeam: Bool { FreeTier.shared.hasTeamLicense || SyncManager.shared.isOn }
 
     /// Which Settings tab is selected ("ai", "general", "team", "stats").
     static let settingsTabKey = "settingsTab"
@@ -153,9 +152,27 @@ final class TeamSpace {
     }
 
     func create(teamName: String, memberName: String) async throws {
-        let created = try await service.create(teamName: teamName, memberName: memberName)
+        let created = try await service.create(teamName: teamName, memberName: memberName,
+                                               via: SyncManager.shared.teamCreate())
         try store.save(created)
         membership = created
+        syncMembership()
+    }
+
+    /// A team another Mac on the same Sync account is on (see SyncManager).
+    /// Shares only meetings from now on, like joining by link.
+    func adopt(_ team: SyncTeamPayload) throws {
+        guard membership == nil else { return }
+        try commit(TeamMembership(teamID: team.teamID, secret: team.secret, teamName: team.teamName,
+                                  memberName: team.memberName, memberID: team.memberID, shared: [:],
+                                  apiBaseURL: team.apiBaseURL, pageBaseURL: team.pageBaseURL,
+                                  autoShare: nil, joinedAt: Date(), excluded: nil), sync: false)
+    }
+
+    /// The membership rides along with Sync, when it's on.
+    private func syncMembership() {
+        guard SyncManager.shared.isOn else { return }
+        Task { await SyncManager.shared.syncNow() }
     }
 
     func join(link: String, memberName: String) async throws {
@@ -169,7 +186,7 @@ final class TeamSpace {
     }
 
     /// Makes a membership the server has confirmed the current one.
-    private func commit(_ checked: TeamMembership) throws {
+    private func commit(_ checked: TeamMembership, sync: Bool = true) throws {
         var joined = checked
         // Re-joining a team (still on it, or one this Mac left) keeps the
         // member id and the record of what was shared.
@@ -189,15 +206,19 @@ final class TeamSpace {
         try store.save(joined)
         membership = joined
         FreeTier.shared.unlockViaTeam()
+        if sync { syncMembership() }
     }
 
     /// Takes this Mac off the team. Notes already on the team page stay
     /// there for the team; remove them first to take them down. The
     /// membership is kept aside so joining again restores it.
-    func leave() {
+    /// With Sync on, this Mac's other devices leave too (the membership
+    /// is the account's); `propagate: false` is that arriving from another Mac.
+    func leave(propagate: Bool = true) {
         if let membership { store.archive(membership) }
         store.clear()
         membership = nil
+        if propagate { syncMembership() }
     }
 
     /// A deleted meeting's team copy comes down with it (best effort): its
@@ -373,18 +394,23 @@ struct TeamSettingsSection: View {
                     // what is missing instead of a button that does nothing.
                     Button("Create team") { create() }
                         .disabled(busy)
-                    Text("Your team license is on. Name the team and click Create team; the invite link is copied for you to send to your teammates.")
+                    Text(FreeTier.shared.hasTeamLicense
+                         ? "Your team license is on. Name the team and click Create team; the invite link is copied for you to send to your teammates."
+                         : "Teams come with Sync. Name the team and click Create team; the invite link is copied for you to send to your teammates. Each teammate needs Sync to read the team's notes on the web.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
+                    Button("Turn on Sync…") {
+                        UserDefaults.standard.set("sync", forKey: TeamSpace.settingsTabKey)
+                    }
+                    Text("Teams come with Sync ($5/month or $48/year). Turn on Sync, then name your team here. Bought a team license before? Paste its code below.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     TextField("Team code", text: $teamCode, prompt: Text("TEAM-XXXX-XXXX"))
                         .onSubmit { redeemTeamCode() }
-                    HStack {
-                        Button("Unlock") { redeemTeamCode() }
-                            .disabled(trimmed(teamCode).isEmpty)
-                        Button("Buy a team license: $40") { NSWorkspace.shared.open(TeamSpace.buyURL) }
-                    }
-                    Text("Starting a team takes a team license: $40 once, unlimited seats, bought by one person. Paste the code from the page you saw after paying, then name your team.")
+                    Button("Unlock") { redeemTeamCode() }
+                        .disabled(trimmed(teamCode).isEmpty)
+                    Text("A team license from before Sync still starts a team, and each teammate on it can claim a free year of Sync.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

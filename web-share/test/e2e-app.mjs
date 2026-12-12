@@ -163,7 +163,7 @@ for (const [author, title, date, minutes, summary, sections, steps] of TEAM_NOTE
   const id = itemID(`team:${TEAM_ID}`);
   const payload = JSON.stringify({
     schemaVersion: 1, kind: "team", teamID: TEAM_ID, secret: TEAM_SECRET.toString("base64url"),
-    teamName: "Example Co", memberName: "Pat", memberID: "member-pat", pageBaseURL: "https://meetmouse.com",
+    teamName: "Example Co", memberName: "Pat", memberID: "member-pat", pageBaseURL: "https://meetmouse.com/t",
     apiBaseURL: "https://meetmouse.com/api/teams",
   });
   assert.equal((await api(`/api/sync/items/meetmouse/${id}`, { method: "PUT", token: mac, raw: seal(id, payload) })).status, 201);

@@ -224,6 +224,30 @@ struct SyncTests {
         check(SyncKeyCheck.mayCreateEnvelope(resetElsewherePending: false),
               "first setup (or Set up again) creates one")
 
+        // Teams are part of Sync: the membership rides as a "team" item
+        // (web-share/test/app.test.mjs opens the same shape).
+        check(SyncCrypto.itemID(accountKey: accountKey, app: "meetmouse",
+                                fileName: SyncTeamPayload.fileName(teamID: "EXAMPLEteamSpace000001"))
+                == "t1tOfWgEBF4roNFJXtblog", "team item id vector")
+        let team = SyncTeamPayload(teamID: "EXAMPLEteamSpace000001",
+                                   secret: SyncCrypto.base64URL(Data(repeating: 42, count: 32)),
+                                   teamName: "Example Co", memberName: "Pat", memberID: "member-pat",
+                                   apiBaseURL: "https://meetmouse.com/api/teams",
+                                   pageBaseURL: "https://meetmouse.com/t")
+        if let data = try? team.encoded() {
+            check(String(decoding: data, as: UTF8.self) == #"{"apiBaseURL":"https:\/\/meetmouse.com\/api\/teams","kind":"team","memberID":"member-pat","memberName":"Pat","pageBaseURL":"https:\/\/meetmouse.com\/t","schemaVersion":1,"secret":"KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio","teamID":"EXAMPLEteamSpace000001","teamName":"Example Co"}"#,
+                  "team payload encodes with sorted keys")
+            check(SyncTeamPayload.kind(of: data) == "team", "team kind peeks")
+            check((try? SyncTeamPayload.decode(data)) == team, "team payload round-trips")
+            check(SyncTeamPayload.kind(of: (try? SyncMeetingPayload(fileName: "a.md", markdown: "x").encoded()) ?? Data()) == "meeting",
+                  "meeting kind peeks")
+        } else {
+            check(false, "team payload encodes")
+        }
+        let badSecret = SyncTeamPayload(teamID: team.teamID, secret: "short", teamName: "x", memberName: "x",
+                                    memberID: "x", apiBaseURL: "x", pageBaseURL: "x")
+        check((try? SyncTeamPayload.decode(badSecret.encoded())) == nil, "a team item without a 32-byte secret is refused")
+
         if failed {
             print("SYNC GATE FAILED")
             exit(1)

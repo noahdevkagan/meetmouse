@@ -7,7 +7,13 @@ The durable "why" behind choices goes in `decisions.md`, not here.
 
 ## Current state (2026-12-11): Mouse+Rhino Sync PR 5, Teams folded into Sync (branch sync-teams, draft, base sync-web)
 
-Plan (in progress):
+Status: built, tests green (web-share npm test 90, tests/sync, tests/team, e2e-app with
+Team tab screenshots in web-share/screenshots/team-*.png), draft PR against sync-web. Untested
+by hand: two real Macs adopting/leaving via Sync, the claim button against a live server.
+Before launch: set `TEAM_GRANT_CUTOFF` (release date), then `TEAMS_LEGACY_CREATE = "closed"`
+once the release is out, and take the $40 purchase page down.
+
+Plan (done):
 - Server: `POST /api/sync/teams` (create a team from a Sync account, entitled only), read-only
   `GET /api/sync/teams/<id>[/notes]` for the web app (session + Sync read + `X-Team-Access`),
   `POST /api/sync/teams/<id>/claim` (one free year of Sync per account for members of a team made

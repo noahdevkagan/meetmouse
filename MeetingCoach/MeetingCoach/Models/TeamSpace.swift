@@ -336,14 +336,23 @@ struct TeamService: Sendable {
         let ciphertext: String
     }
 
-    func create(teamName: String, memberName: String) async throws -> TeamMembership {
+    /// Where a Sync account creates its team: POST /api/sync/teams with the
+    /// Sync session (Teams are part of Sync). nil: the old account-free
+    /// create for team-license holders.
+    struct SyncCreate: Sendable {
+        let url: URL
+        let sessionToken: String
+    }
+
+    func create(teamName: String, memberName: String, via sync: SyncCreate? = nil) async throws -> TeamMembership {
         let teamID = WebShareCrypto.base64URL(TeamCrypto.randomBytes(count: 16))
         let secret = TeamCrypto.randomBytes(count: 32)
         let name = teamName.trimmingCharacters(in: .whitespacesAndNewlines)
         let sealed = try TeamCrypto.seal(TeamName(name: name), secret: secret,
                                          teamID: teamID, context: "name")
-        var request = URLRequest(url: apiBaseURL.appendingPathComponent("create"))
+        var request = URLRequest(url: sync?.url ?? apiBaseURL.appendingPathComponent("create"))
         request.httpMethod = "POST"
+        if let sync { request.setValue("Bearer \(sync.sessionToken)", forHTTPHeaderField: "Authorization") }
         request.httpBody = try JSONEncoder().encode(CreateRequest(
             id: teamID, accessHash: TeamCrypto.accessHash(secret: secret),
             nameNonce: sealed.nonce, nameCiphertext: sealed.ciphertext))
