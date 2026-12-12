@@ -9,7 +9,7 @@ Keep bullets short and user-facing — what changed for *them*, not how.
 
 ## Unreleased
 
-- Teams are part of Sync now: with Sync on, Create team works without a team license, your team follows you to a new Mac, and app.meetmouse.com has a Team tab with everyone's shared notes. Bought a team license before? Your team keeps working, and each teammate can claim a free year of Sync in Settings → Sync.
+- Teams are part of Sync now: with Sync on, Create team works without a team license, your team follows you to a new Mac, and app.meetmouse.com has a Team tab with everyone's shared notes. A team license still starts a team without Sync, and if your team was already sharing notes before this update, each teammate can claim a free year of Sync in Settings → Sync.
 
 ## 0.40.0 — 2026-12-03
 

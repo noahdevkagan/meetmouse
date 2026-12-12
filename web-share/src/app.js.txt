@@ -815,7 +815,10 @@ function renderTeam() {
   }));
   $("#teamMore").hidden = !entry.next;
   if (!entry.loaded) return;
-  if (!entry.notes.size) {
+  if (!entry.notes.size && entry.failed) {
+    // Every note failed to open: say so, not "no notes yet".
+    setStatus("#teamStatus", `${entry.failed} note${entry.failed === 1 ? "" : "s"} couldn't be opened.`, true);
+  } else if (!entry.notes.size) {
     setStatus("#teamStatus", "No notes yet. They appear here as teammates finish meetings in MeetMouse.");
   } else if (!notes.length) {
     setStatus("#teamStatus", entry.next ? "No match in the notes loaded so far. Load older notes to search further back." : "No notes match that search.");

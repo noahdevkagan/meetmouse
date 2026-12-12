@@ -128,9 +128,13 @@ final class TeamSpace {
     }
 
     /// Teams are part of Sync: a Sync account creates the team, members
-    /// join by link. A team license bought before Sync ($40 once, no longer
-    /// sold) still creates one without Sync.
-    var canCreateTeam: Bool { FreeTier.shared.hasTeamLicense || SyncManager.shared.isOn }
+    /// join by link. A team license still creates one without Sync (the
+    /// account-free create stays open for license holders).
+    var createRoute: TeamService.CreateRoute {
+        .choose(syncWritable: SyncManager.shared.isWritable, hasLicense: FreeTier.shared.hasTeamLicense)
+    }
+
+    var canCreateTeam: Bool { createRoute != .unavailable }
 
     /// Which Settings tab is selected ("ai", "general", "team", "stats").
     static let settingsTabKey = "settingsTab"
@@ -152,8 +156,21 @@ final class TeamSpace {
     }
 
     func create(teamName: String, memberName: String) async throws {
-        let created = try await service.create(teamName: teamName, memberName: memberName,
-                                               via: SyncManager.shared.teamCreate())
+        let created: TeamMembership
+        switch createRoute {
+        case .unavailable:
+            throw TeamError.syncNeedsSubscription
+        case .license:
+            created = try await service.create(teamName: teamName, memberName: memberName)
+        case .sync:
+            guard let via = SyncManager.shared.teamCreate() else { throw TeamError.syncSignedOut }
+            do {
+                created = try await service.create(teamName: teamName, memberName: memberName, via: via)
+            } catch TeamError.syncNeedsSubscription where FreeTier.shared.hasTeamLicense {
+                // Sync lapsed since the last pass: the license still creates.
+                created = try await service.create(teamName: teamName, memberName: memberName)
+            }
+        }
         try store.save(created)
         membership = created
         syncMembership()
@@ -400,17 +417,19 @@ struct TeamSettingsSection: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    Button("Turn on Sync…") {
+                    Button(SyncManager.shared.isOn ? "Renew Sync…" : "Turn on Sync…") {
                         UserDefaults.standard.set("sync", forKey: TeamSpace.settingsTabKey)
                     }
-                    Text("Teams come with Sync ($5/month or $48/year). Turn on Sync, then name your team here. Bought a team license before? Paste its code below.")
+                    Text(SyncManager.shared.isOn
+                         ? "Sync has lapsed on this account, and starting a team takes active Sync. Renew it in the Sync tab, then name your team here. Have a team license? Paste its code below."
+                         : "Teams come with Sync ($5/month or $48/year). Turn on Sync, then name your team here. Have a team license? Paste its code below.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     TextField("Team code", text: $teamCode, prompt: Text("TEAM-XXXX-XXXX"))
                         .onSubmit { redeemTeamCode() }
                     Button("Unlock") { redeemTeamCode() }
                         .disabled(trimmed(teamCode).isEmpty)
-                    Text("A team license from before Sync still starts a team, and each teammate on it can claim a free year of Sync.")
+                    Text("A team license starts a team without Sync. Teams that were already sharing notes before Sync get a free year of Sync for each teammate (Settings → Sync).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

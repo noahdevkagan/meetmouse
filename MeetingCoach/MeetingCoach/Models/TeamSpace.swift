@@ -278,6 +278,10 @@ enum TeamError: Error, LocalizedError, Equatable, Sendable {
     case wrongLink
     case unreadable
     case noteTooLarge
+    /// Creating through Sync (POST /api/sync/teams): signed out of Sync.
+    case syncSignedOut
+    /// Creating through Sync: the account's Sync isn't active (402).
+    case syncNeedsSubscription
     case server(status: Int, message: String?)
 
     var errorDescription: String? {
@@ -292,6 +296,10 @@ enum TeamError: Error, LocalizedError, Equatable, Sendable {
             return "The team page sent something MeetMouse couldn't read."
         case .noteTooLarge:
             return "These notes are too long for the team page (64 KB limit)."
+        case .syncSignedOut:
+            return "Sync on this Mac is signed out. Sign in again in Settings → Sync, then create the team."
+        case .syncNeedsSubscription:
+            return "Starting a team takes active Sync (or a team license). Renew Sync in Settings → Sync, then try again."
         case let .server(status, message):
             if let message, !message.isEmpty { return message }
             return "The team service returned HTTP \(status)."
@@ -336,6 +344,20 @@ struct TeamService: Sendable {
         let ciphertext: String
     }
 
+    /// Which create a Mac uses. Sync's only while the account can write
+    /// (a lapsed one gets 402); otherwise a team license uses the
+    /// account-free create, which stays open. Neither: no Create button.
+    enum CreateRoute: Equatable, Sendable {
+        case sync
+        case license
+        case unavailable
+
+        static func choose(syncWritable: Bool, hasLicense: Bool) -> CreateRoute {
+            if syncWritable { return .sync }
+            return hasLicense ? .license : .unavailable
+        }
+    }
+
     /// Where a Sync account creates its team: POST /api/sync/teams with the
     /// Sync session (Teams are part of Sync). nil: the old account-free
     /// create for team-license holders.
@@ -356,7 +378,7 @@ struct TeamService: Sendable {
         request.httpBody = try JSONEncoder().encode(CreateRequest(
             id: teamID, accessHash: TeamCrypto.accessHash(secret: secret),
             nameNonce: sealed.nonce, nameCiphertext: sealed.ciphertext))
-        _ = try await send(request, secret: nil, expecting: [201])
+        _ = try await send(request, secret: nil, expecting: [201], viaSync: sync != nil)
         return membership(teamID: teamID, secret: WebShareCrypto.base64URL(secret),
                           teamName: name, memberName: memberName)
     }
@@ -419,8 +441,23 @@ struct TeamService: Sendable {
                        joinedAt: Date())
     }
 
+    /// `viaSync`: the request carries the Sync session, not a team token,
+    /// so 401/402 are about Sync, not the invite link.
+    /// The TeamError for a status with its own meaning; nil: use the
+    /// server's message.
+    static func failure(status: Int, viaSync: Bool) -> TeamError? {
+        if viaSync {
+            if status == 401 { return .syncSignedOut }
+            if status == 402 { return .syncNeedsSubscription }
+            return nil
+        }
+        if status == 404 { return .notFound }
+        if status == 401 || status == 403 { return .wrongLink }
+        return nil
+    }
+
     private func send(_ original: URLRequest, secret: Data?,
-                      expecting: Set<Int>) async throws -> Data {
+                      expecting: Set<Int>, viaSync: Bool = false) async throws -> Data {
         var request = original
         request.timeoutInterval = 15
         if request.httpBody != nil {
@@ -433,8 +470,7 @@ struct TeamService: Sendable {
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if expecting.contains(status) { return data }
-        if status == 404 { throw TeamError.notFound }
-        if status == 401 || status == 403 { throw TeamError.wrongLink }
+        if let failure = Self.failure(status: status, viaSync: viaSync) { throw failure }
         struct ErrorBody: Decodable { let error: String }
         throw TeamError.server(status: status,
                                message: (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error)

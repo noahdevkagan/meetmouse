@@ -2888,15 +2888,37 @@ no SwiftUI environment.
   share pages.
 - **Join doesn't need Sync.** Joining by link still works on any Mac (the Team tab must keep
   working without Sync); reading the team on the web is what needs Sync.
-- **Create:** Sync accounts create via `POST /api/sync/teams`; the old license path stays
-  until `TEAMS_LEGACY_CREATE = "closed"` (flip after the Mac release ships), which 410s with
-  an "update MeetMouse and turn on Sync" message.
+- **Create:** Sync accounts create via `POST /api/sync/teams` while Sync is writable; the old
+  account-free `/api/teams/create` stays open for good (Noah, Dec 11): team-license holders
+  without Sync, or whose Sync lapsed, keep creating teams with it. `TEAMS_LEGACY_CREATE =
+  "closed"` remains only as an emergency switch; nothing plans to flip it. The Mac picks Sync
+  create only when `isWritable` (on and not paused), else the license path
+  (`TeamService.CreateRoute`); no writable Sync and no license, no Create button.
 - **Free year for old team seats is a comp grant, not a Stripe coupon.** `sync_grants` row per
-  account, one year from the claim, `TEAM_GRANT_SEATS` (25) per team, only for teams created
-  before `TEAM_GRANT_CUTOFF`. `effectiveSubscription` merges it with Stripe: an entitled real
-  subscription wins; an expired grant reads as canceled at `until` with no grace (so the
-  30-day read window counts from then). No card needed, nothing to cancel.
+  account, one year from the claim, `TEAM_GRANT_SEATS` (25) per team. `effectiveSubscription`
+  merges it with Stripe: an entitled real subscription wins; an expired grant reads as
+  canceled at `until` with no grace (so the 30-day read window counts from then). No card
+  needed, nothing to cancel. A claim never answers "free until" a past date: an account whose
+  year is over gets 410.
+- **Eligibility can't depend on closing legacy create** (it has no license check, so anyone
+  can mint teams). Migration 0007 snapshots `team_grant_teams`: teams that existed and had at
+  least one shared note at the moment it runs; that moment is the cutoff, so it's never later
+  than the deploy (apply 0007 before deploying the Worker). Teams made later are never
+  eligible, however they were made, and a snapshot survives notes expiring or being removed.
+  The server doesn't record membership or who shared which note (notes are opaque, and
+  joining is just holding the secret), so per-member proof isn't possible: the bound is
+  had-notes-before-cutoff + the per-team seat cap + one grant per account. The seat cap is
+  one conditional `INSERT … SELECT … WHERE count < seats`, so racing claims can't overshoot.
+  Residual: anyone who mints teams with notes before the migration runs gets them listed.
+- **Team item bookkeeping on the Mac is `SyncTeamState` (SyncCore.swift, tested in
+  tests/sync).** A switch puts the new item, then deletes the old; a failed delete stays in
+  `pendingDeletes` and is retried every pass (the stored `itemID` moves to the new team right
+  away, because a tombstone for the stored id means "left elsewhere"). A team item from
+  another Mac that this Mac can't take yet (it's on another team, or the pass stopped) is
+  remembered as `candidate` and adopted on a later pass once this Mac has no team, so it's
+  never skipped for good when the cursor moves past it. A candidate equal to a team this Mac
+  just left is not re-adopted.
 - **One team per account, membership follows the account.** Leave on one Mac deletes the item;
   other Macs see the tombstone and leave too. A Mac that is already on another team never gets
-  switched by a synced item; a Mac with no team adopts the newest one put in the pass. Adopted
+  switched by a synced item; a Mac with no team adopts the newest unadopted one (`candidate`). Adopted
   memberships set `joinedAt` to now, so only new meetings auto-share from that Mac.

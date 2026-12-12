@@ -3,7 +3,7 @@
 // here only as a SHA-256 hash) and an encryption key from it. Notes and the
 // team name are opaque ciphertext to the server.
 import { sha256Base64URL } from "./core.js";
-import { TEAM_GRANT_DAYS, teamAccess, teamGrantCutoff, teamGrantSeats } from "./entitlement.js";
+import { TEAM_GRANT_DAYS, teamAccess, teamGrantSeats } from "./entitlement.js";
 
 const ID = "[A-Za-z0-9_-]{22}";
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
@@ -102,9 +102,11 @@ async function memberByToken(token, teamID, env, reply) {
   return { team };
 }
 
-/// Teams are part of Sync now. The account-free create (old $40 team
-/// license, MeetMouse 0.41 and older) stays open so licensed buyers on old
-/// versions can still start their team, until TEAMS_LEGACY_CREATE is "closed".
+/// Teams are part of Sync now, but the account-free create stays open for
+/// good: team-license holders without Sync keep starting teams with it (and
+/// MeetMouse 0.41 and older only knows this route). TEAMS_LEGACY_CREATE =
+/// "closed" is an emergency switch only; nothing plans to flip it. The free
+/// year doesn't depend on it (team_grant_teams, migration 0007).
 export function legacyCreateOpen(env) {
   return env?.TEAMS_LEGACY_CREATE !== "closed";
 }
@@ -269,7 +271,7 @@ export async function handleTeam(route, request, env, url, reply) {
 //   GET  /api/sync/teams/<id>              name (sealed) + note count  } web app,
 //   GET  /api/sync/teams/<id>/notes?before= sealed notes, newest first } Sync read
 //   POST /api/sync/teams/<id>/claim        free year of Sync for a member of a
-//                                          team made before TEAM_GRANT_CUTOFF
+//                                          team in use before Sync (migration 0007)
 
 export function syncTeamRoute(pathname) {
   if (pathname === "/api/sync/teams") return { action: "create" };
@@ -285,31 +287,45 @@ export function syncTeamRoute(pathname) {
 const teamHeader = (request, teamID, env, reply) =>
   memberByToken(request.headers.get("x-team-access") ?? "", teamID, env, reply);
 
+const changes = result => Number(result?.meta?.changes ?? result?.changes ?? 0);
+
+// Eligibility is fixed in the database, not by config: migration 0007 lists
+// the teams that existed and had shared a note when it ran
+// (team_grant_teams). Legacy create stays open for license holders, so a
+// team made after that is never eligible, however it was made. The server
+// doesn't know who joined a team, so TEAM_GRANT_SEATS per team bounds it.
 async function claimFreeYear(request, teamID, env, account, reply, time) {
-  const cutoff = teamGrantCutoff(env);
-  if (cutoff === null) return reply.error("There's no free year on offer.", 404);
   const { team, failure } = await teamHeader(request, teamID, env, reply);
   if (failure) return failure;
-  if (Number(team.created_at) >= cutoff) {
-    return reply.error("The free year is for teams from before Sync. This team is newer.", 403);
+  const eligible = await env.DB.prepare("SELECT cutoff FROM team_grant_teams WHERE team_id = ?1")
+    .bind(teamID).first();
+  if (!eligible || Number(team.created_at) >= Number(eligible.cutoff)) {
+    return reply.error("The free year is for teams that were sharing notes before Sync. This team isn't one of them.", 403);
   }
   const existing = await env.DB.prepare("SELECT until FROM sync_grants WHERE account_id = ?1")
     .bind(account.accountID).first();
-  if (existing) return reply.json({ until: Number(existing.until), claimed: false });
-  const used = await env.DB.prepare("SELECT count(*) AS n FROM sync_grants WHERE team_id = ?1")
-    .bind(teamID).first();
-  if (Number(used?.n ?? 0) >= teamGrantSeats(env)) {
-    return reply.error("Every free seat for this team has been claimed.", 409);
-  }
+  if (existing) return grantReply(existing, false, reply, time);
   const until = time + TEAM_GRANT_DAYS * 24 * 60 * 60;
-  // The primary key keeps it to one per account if two claims race.
-  await env.DB.prepare(
+  // One statement, so two claims can't both take the last seat; the primary
+  // key keeps it to one per account.
+  const inserted = await env.DB.prepare(
     `INSERT INTO sync_grants (account_id, until, reason, team_id, created_at)
-     VALUES (?1, ?2, 'team', ?3, ?4) ON CONFLICT (account_id) DO NOTHING`,
-  ).bind(account.accountID, until, teamID, time).run();
+     SELECT ?1, ?2, 'team', ?3, ?4
+     WHERE (SELECT count(*) FROM sync_grants WHERE team_id = ?3) < ?5
+     ON CONFLICT (account_id) DO NOTHING`,
+  ).bind(account.accountID, until, teamID, time, teamGrantSeats(env)).run();
   const row = await env.DB.prepare("SELECT until FROM sync_grants WHERE account_id = ?1")
     .bind(account.accountID).first();
-  return reply.json({ until: Number(row.until), claimed: true }, 201);
+  if (!row) return reply.error("Every free seat for this team has been claimed.", 409);
+  return grantReply(row, changes(inserted) > 0, reply, time);
+}
+
+// A claim never answers with a year that's already over: that account had
+// its free year.
+function grantReply(row, claimed, reply, time) {
+  const until = Number(row.until);
+  if (until <= time) return reply.error("You've had your free year of Sync. It ended, so Sync needs a subscription now.", 410);
+  return reply.json({ until, claimed }, claimed ? 201 : 200);
 }
 
 /// `subscription` is the account's effective subscription (accounts.js

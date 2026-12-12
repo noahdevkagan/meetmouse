@@ -248,6 +248,85 @@ struct SyncTests {
                                     memberID: "x", apiBaseURL: "x", pageBaseURL: "x")
         check((try? SyncTeamPayload.decode(badSecret.encoded())) == nil, "a team item without a 32-byte secret is refused")
 
+        // Switching teams: the old item's delete failed. It stays pending
+        // (retried each pass), and the stored id moves to the new team, so
+        // the old item's tombstone later doesn't read as "left elsewhere".
+        var teams = SyncTeamState()
+        teams.put("teamA", hash: "h1")
+        check(teams.toDelete(onTeam: true).isEmpty, "nothing to delete while on the team")
+        teams.put("teamB", hash: "h2")
+        check(teams.itemID == "teamB" && teams.pendingDeletes == ["teamA"], "switch: the old item waits to be deleted")
+        check(teams.toDelete(onTeam: true) == ["teamA"], "a failed delete is retried next pass")
+        let oldTombstone = teams.observe(itemID: "teamA", deleted: true, isTeam: false)
+        check(!oldTombstone, "the old item's own tombstone doesn't take this Mac off its new team")
+        check(teams.pendingDeletes.isEmpty, "a tombstone settles the pending delete")
+        teams.put("teamC", hash: "h3")
+        teams.deleted("teamB")
+        check(teams.pendingDeletes.isEmpty && teams.itemID == "teamC", "a delete that went through is done")
+        // Leave: this Mac's own item is deleted, and only then forgotten.
+        check(teams.toDelete(onTeam: false) == ["teamC"], "after Leave the team item is deleted")
+        check(teams.itemID == "teamC", "the stored id stays until the delete goes through")
+        teams.deleted("teamC")
+        check(teams.itemID == nil && teams.toDelete(onTeam: false).isEmpty, "then it's forgotten")
+
+        // A team item from another Mac while this one is on another team (or
+        // the pass stopped): remembered, adopted once this Mac has no team.
+        var elsewhere = SyncTeamState()
+        elsewhere.put("teamX", hash: "hx")
+        _ = elsewhere.observe(itemID: "teamY", deleted: false, isTeam: true)
+        let whileOnX = elsewhere.adoptable(currentItemID: "teamX")
+        check(whileOnX == nil, "a Mac on another team keeps it")
+        check(elsewhere.candidate == "teamY", "but remembers the elsewhere team's item")
+        let leftElsewhere = elsewhere.observe(itemID: "teamX", deleted: true, isTeam: false)
+        check(leftElsewhere, "the old team's tombstone: left elsewhere")
+        let onNoTeam = elsewhere.adoptable(currentItemID: nil)
+        check(onNoTeam == "teamY", "a Mac with no team adopts the remembered item")
+        elsewhere.resolveCandidate(as: "teamY", hash: "hy")
+        check(elsewhere.itemID == "teamY" && elsewhere.candidate == nil, "adopted: it's this Mac's item now")
+        let afterAdopt = elsewhere.adoptable(currentItemID: "teamY")
+        check(afterAdopt == nil, "nothing more to adopt")
+        // Our own put coming back is not something to adopt.
+        _ = elsewhere.observe(itemID: "teamY", deleted: false, isTeam: true)
+        let ownItem = elsewhere.adoptable(currentItemID: "teamY")
+        check(ownItem == nil && elsewhere.candidate == nil, "own item clears the candidate")
+        // A candidate deleted before this Mac took it is dropped.
+        _ = elsewhere.observe(itemID: "teamZ", deleted: false, isTeam: true)
+        _ = elsewhere.observe(itemID: "teamZ", deleted: true, isTeam: false)
+        check(elsewhere.candidate == nil, "a deleted candidate is dropped")
+        // Just left a team whose item came back before the delete: never re-adopted.
+        var left = SyncTeamState()
+        left.put("teamL", hash: "hl")
+        _ = left.observe(itemID: "teamL", deleted: false, isTeam: true)
+        let justLeft = left.adoptable(currentItemID: nil)
+        check(justLeft == nil, "a team this Mac just left isn't re-adopted")
+        check(left.toDelete(onTeam: false) == ["teamL"], "it's deleted instead")
+        // Meetings never become candidates.
+        var meetings = SyncTeamState()
+        _ = meetings.observe(itemID: "meeting1", deleted: false, isTeam: false)
+        check(meetings.candidate == nil, "meeting items aren't team candidates")
+        if let state = try? JSONEncoder().encode(elsewhere), let back = try? JSONDecoder().decode(SyncTeamState.self, from: state) {
+            check(back == elsewhere, "team state survives a relaunch")
+        } else {
+            check(false, "team state encodes")
+        }
+
+        // Claiming the free year: server reasons are shown as they are, and a
+        // year that's over is never "free until" a past date.
+        let claimTime = Date(timeIntervalSince1970: 1_800_000_000)
+        let body = { (json: String) in Data(json.utf8) }
+        check(TeamClaimReply.parse(status: 201, body: body(#"{"until":1830000000,"claimed":true}"#), now: claimTime)
+                == .freeUntil(Date(timeIntervalSince1970: 1_830_000_000)), "a claim gives the end date")
+        check(TeamClaimReply.parse(status: 200, body: body(#"{"until":1700000000,"claimed":false}"#), now: claimTime)
+                == .refused(TeamClaimReply.used), "an expired year is refused, not 'free until' the past")
+        check(TeamClaimReply.parse(status: 409, body: body(#"{"error":"Every free seat for this team has been claimed."}"#), now: claimTime)
+                == .refused("Every free seat for this team has been claimed."), "409 shows the server's words")
+        check(TeamClaimReply.parse(status: 404, body: Data(), now: claimTime)
+                == .refused("That team wasn't found. It may have been removed."), "404 without a body reads as words")
+        check(TeamClaimReply.parse(status: 410, body: body(#"{"error":"You've had your free year of Sync."}"#), now: claimTime)
+                == .refused("You've had your free year of Sync."), "410 shows the server's words")
+        check(TeamClaimReply.parse(status: 403, body: Data(), now: now)
+                != .refused(""), "403 is never blank")
+
         if failed {
             print("SYNC GATE FAILED")
             exit(1)

@@ -7,19 +7,27 @@ The durable "why" behind choices goes in `decisions.md`, not here.
 
 ## Current state (2026-12-11): Mouse+Rhino Sync PR 5, Teams folded into Sync (branch sync-teams, draft, base sync-web)
 
-Status: built, tests green (web-share npm test 90, tests/sync, tests/team, e2e-app with
-Team tab screenshots in web-share/screenshots/team-*.png), draft PR against sync-web. Untested
-by hand: two real Macs adopting/leaving via Sync, the claim button against a live server.
-Before launch: set `TEAM_GRANT_CUTOFF` (release date), then `TEAMS_LEGACY_CREATE = "closed"`
-once the release is out, and take the $40 purchase page down.
+Status: built, review fixes in (Dec 11), tests green (web-share npm test 92, tests/sync,
+tests/team, e2e-app with Team tab screenshots in web-share/screenshots/team-*.png), draft PR
+against sync-web. Untested by hand: two real Macs adopting/leaving/switching via Sync, the claim
+button against a live server.
+Before launch: apply migration 0007 before deploying the Worker (its snapshot of eligible
+teams is the free-year cutoff). Legacy `/api/teams/create` stays open for good (license holders
+without Sync); decide separately whether to keep selling the $40 license.
+
+Review fixes (Dec 11): free year only for teams in `team_grant_teams` (existed + had a shared
+note when 0007 ran), atomic seat cap, expired grant → 410; Mac keeps failed team-item deletes
+in `SyncTeamState.pendingDeletes` and remembers an unadopted team item (`candidate`) for a Mac
+with no team; Create uses Sync only while writable, else the license path; claim shows the
+server's reason; Sync-create 401/402 have their own errors.
 
 Plan (done):
 - Server: `POST /api/sync/teams` (create a team from a Sync account, entitled only), read-only
   `GET /api/sync/teams/<id>[/notes]` for the web app (session + Sync read + `X-Team-Access`),
-  `POST /api/sync/teams/<id>/claim` (one free year of Sync per account for members of a team made
-  before `TEAM_GRANT_CUTOFF`, `TEAM_GRANT_SEATS` per team), `sync_grants` (migration 0007) counted
-  by `effectiveSubscription` in entitlement.js. Legacy `/api/teams/create` stays open unless
-  `TEAMS_LEGACY_CREATE = "closed"`. /t/ pages and the team API unchanged.
+  `POST /api/sync/teams/<id>/claim` (one free year of Sync per account for members of a team in
+  `team_grant_teams`, `TEAM_GRANT_SEATS` per team), `sync_grants` (migration 0007) counted
+  by `effectiveSubscription` in entitlement.js. Legacy `/api/teams/create` stays open
+  (`TEAMS_LEGACY_CREATE = "closed"` is an emergency switch only). /t/ pages and the team API unchanged.
 - Web app: Team tab, notes decrypted in the browser from the team secret in a `kind: "team"` item.
 - Mac: the membership rides as a sealed sync item (`team:<teamID>`), adopted on a new Mac; Create
   team works with Sync or the old license; Settings → Sync offers the free year to team members.

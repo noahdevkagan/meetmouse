@@ -211,9 +211,6 @@ enum RecoveryKey {
     }
 }
 
-/// What one synced meeting carries: the session file verbatim (notes, AI
-/// review and transcript all live in the .md), its sidecar and chat, plus
-/// the few fields a list view needs without parsing markdown.
 /// This Mac's team membership as a synced item (Teams are part of Sync): a
 /// new Mac signed in to the same account joins the team by itself, and the
 /// web app reads the team's notes with the secret. Item id from file name
@@ -254,6 +251,113 @@ struct SyncTeamPayload: Codable, Equatable, Sendable {
     }
 }
 
+/// This Mac's side of the account's team item, kept in UserDefaults. Pure,
+/// so tests/sync can drive it; SyncManager does the network calls.
+///
+/// - `itemID`/`hash`: this Mac's team item as last put. Its tombstone in
+///   /changes means another Mac left the team, so this one leaves too.
+/// - `pendingDeletes`: old team items (after switching teams) whose delete
+///   hasn't gone through yet; retried every pass until done or gone.
+/// - `candidate`: the newest team item put by another Mac that this Mac
+///   hasn't adopted (it was on another team, or the pass stopped). A Mac
+///   with no team adopts it on a later pass, so it's never skipped for good.
+struct SyncTeamState: Codable, Equatable, Sendable {
+    var itemID: String?
+    var hash: String?
+    var pendingDeletes: [String] = []
+    var candidate: String?
+
+    /// Feed every change from /changes, in order. `isTeam`: a live item that
+    /// opened as a team. Returns true when it's the deletion of this Mac's
+    /// team item (left elsewhere): the caller takes this Mac off the team.
+    mutating func observe(itemID id: String, deleted: Bool, isTeam: Bool) -> Bool {
+        guard deleted else {
+            if isTeam { candidate = id }
+            return false
+        }
+        pendingDeletes.removeAll { $0 == id }
+        if candidate == id { candidate = nil }
+        guard id == itemID else { return false }
+        itemID = nil
+        hash = nil
+        return true
+    }
+
+    /// After a pull: the team item this Mac should adopt, if any.
+    /// `currentItemID` is this Mac's own team's item id (nil: no team). A
+    /// candidate that is this Mac's own team is done with; one this Mac is
+    /// about to delete (it just left that team) is never adopted.
+    mutating func adoptable(currentItemID: String?) -> String? {
+        guard let candidate else { return nil }
+        if candidate == currentItemID { self.candidate = nil; return nil }
+        guard currentItemID == nil, candidate != itemID, !pendingDeletes.contains(candidate) else { return nil }
+        return candidate
+    }
+
+    /// The candidate was adopted (or turned out gone or unreadable: `as: nil`).
+    mutating func resolveCandidate(as adopted: String?, hash: String? = nil) {
+        candidate = nil
+        if let adopted { itemID = adopted; self.hash = hash }
+    }
+
+    /// This Mac's team item was put. A different old one moves to
+    /// `pendingDeletes`, where it stays until its delete goes through.
+    mutating func put(_ id: String, hash: String) {
+        if let old = itemID, old != id, !pendingDeletes.contains(old) { pendingDeletes.append(old) }
+        itemID = id
+        self.hash = hash
+    }
+
+    /// A delete went through (or the item was already gone).
+    mutating func deleted(_ id: String) {
+        pendingDeletes.removeAll { $0 == id }
+        if itemID == id { itemID = nil; hash = nil }
+    }
+
+    /// Ids to delete this pass: old team items, plus this Mac's own item
+    /// once it has left the team (`onTeam` false).
+    func toDelete(onTeam: Bool) -> [String] {
+        var ids = pendingDeletes
+        if !onTeam, let itemID, !ids.contains(itemID) { ids.append(itemID) }
+        return ids
+    }
+}
+
+/// The answer to POST /api/sync/teams/<id>/claim, as words for Settings.
+enum TeamClaimReply {
+    enum Outcome: Equatable, Sendable {
+        case freeUntil(Date)
+        case refused(String)
+    }
+
+    /// `status` and `body` from the server; 401 is handled by the caller.
+    static func parse(status: Int, body: Data, now: Date = Date()) -> Outcome {
+        struct Granted: Decodable { let until: Double }
+        struct Refusal: Decodable { let error: String }
+        if status == 200 || status == 201, let granted = try? JSONDecoder().decode(Granted.self, from: body) {
+            let until = Date(timeIntervalSince1970: granted.until)
+            // Never "free until" a day that's gone: the year was used.
+            guard until > now else { return .refused(Self.used) }
+            return .freeUntil(until)
+        }
+        if let message = (try? JSONDecoder().decode(Refusal.self, from: body))?.error, !message.isEmpty {
+            return .refused(message)
+        }
+        switch status {
+        case 403: return .refused("The free year is for teams that were sharing notes before Sync. This team isn't one of them.")
+        case 404: return .refused("That team wasn't found. It may have been removed.")
+        case 409: return .refused("Every free seat for this team has been claimed.")
+        case 410: return .refused(Self.used)
+        default: return .refused("The Sync server answered \(status). Try again in a minute.")
+        }
+    }
+
+    static let used = "You've had your free year of Sync. It ended, so Sync needs a subscription now."
+}
+
+/// What one synced meeting carries: the session file verbatim (notes, AI
+/// review and transcript all live in the .md), its sidecar and chat, plus
+/// the few fields a list view needs without parsing markdown.
 struct SyncMeetingPayload: Codable, Equatable, Sendable {
     var schemaVersion = 1
     var kind = "meeting"

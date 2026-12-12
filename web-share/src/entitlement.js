@@ -141,10 +141,3 @@ export function teamGrantSeats(env) {
   const seats = Number(env?.TEAM_GRANT_SEATS ?? DEFAULT_TEAM_GRANT_SEATS);
   return Number.isInteger(seats) && seats >= 0 ? seats : DEFAULT_TEAM_GRANT_SEATS;
 }
-
-/// Teams created before this time (unix seconds, TEAM_GRANT_CUTOFF) are
-/// "from before Sync". Unset → no free years on offer.
-export function teamGrantCutoff(env) {
-  const cutoff = Number(env?.TEAM_GRANT_CUTOFF);
-  return Number.isInteger(cutoff) && cutoff > 0 ? cutoff : null;
-}

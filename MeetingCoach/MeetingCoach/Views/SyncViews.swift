@@ -86,10 +86,9 @@ final class SyncManager {
     /// device doing Start over); only "Set up again from this Mac" does.
     static let resetElsewhereKey = "syncResetElsewhere"
     nonisolated static let app = "meetmouse"
-    /// The item id and payload hash of this Mac's team as last put to Sync
-    /// (Teams are part of Sync; see SyncTeamPayload).
-    static let teamItemKey = "syncTeamItemID"
-    static let teamHashKey = "syncTeamHash"
+    /// This Mac's side of the account's team item (SyncTeamState in
+    /// SyncCore.swift; Teams are part of Sync, see SyncTeamPayload).
+    static let teamStateKey = "syncTeamState"
     static let deviceName = Host.current().localizedName ?? "Mac"
 
     private let service: SyncService
@@ -102,6 +101,22 @@ final class SyncManager {
     private var setupTask: Task<Void, Never>?
 
     var isOn: Bool { stage == .on }
+    /// Sync is on and the account can write (not lapsed): what creating a
+    /// team from this account takes.
+    var isWritable: Bool { stage == .on && !paused }
+
+    @ObservationIgnored private var teamState: SyncTeamState = SyncManager.loadTeamState() {
+        didSet {
+            guard teamState != oldValue else { return }
+            UserDefaults.standard.set(try? JSONEncoder().encode(teamState), forKey: Self.teamStateKey)
+        }
+    }
+
+    private static func loadTeamState() -> SyncTeamState {
+        guard let data = UserDefaults.standard.data(forKey: teamStateKey),
+              let state = try? JSONDecoder().decode(SyncTeamState.self, from: data) else { return SyncTeamState() }
+        return state
+    }
 
     init(service: SyncService = SyncService()) {
         self.service = service
@@ -446,6 +461,7 @@ final class SyncManager {
             guard await keyStillCurrent() else { break }
             await scan()
             await pull()
+            await adoptTeam()
             await syncTeam()
             await drainQueue()
         } while rerun && stage == .on
@@ -573,28 +589,23 @@ final class SyncManager {
     private func pull() async {
         guard let token, let accountKey else { return }
         let dir = AppSupport.sessionsDir
-        // Team items put since the last pass (another Mac created or joined
-        // one). Joined after the pass, so a switch's delete of the old team
-        // (which comes later in the list) is seen first.
-        var newTeams: [(id: String, team: SyncTeamPayload)] = []
-        defer {
-            saveLedger()
-            if let newest = newTeams.last { adoptTeam(newest.team, itemID: newest.id) }
-        }
+        // Team items only mark a candidate here (SyncTeamState); adopting
+        // waits for adoptTeam after the pull, so a switch's delete of the old
+        // team (later in the list, or in a later pass) is seen first, and a
+        // team item this Mac couldn't take yet is remembered, not skipped.
+        defer { saveLedger() }
         do {
             while stage == .on {
                 let page = try await service.changes(since: ledger.cursor, token: token)
                 paused = !page.writable
                 for change in page.items {
-                    if change.deleted, change.id == UserDefaults.standard.string(forKey: Self.teamItemKey) {
-                        teamLeftElsewhere()
-                    }
+                    var isTeam = false
                     if !change.deleted, !ledger.knownItemIDs.contains(change.id) {
                         do {
                             // nil: deleted since the list was made.
                             let blob = try await service.getItem(itemID: change.id, token: token)
-                            if let blob, let team = Self.openTeam(blob, itemID: change.id, accountKey: accountKey) {
-                                newTeams.append((change.id, team))
+                            if let blob, Self.openTeam(blob, itemID: change.id, accountKey: accountKey) != nil {
+                                isTeam = true
                             } else if let blob, let restored = try await Task.detached(operation: {
                                    try Self.restore(blob, itemID: change.id, accountKey: accountKey, into: dir)
                                }).value {
@@ -606,6 +617,9 @@ final class SyncManager {
                             // key): skip it rather than block every later item.
                         } catch is DecodingError {
                         }
+                    }
+                    if teamState.observe(itemID: change.id, deleted: change.deleted, isTeam: isTeam) {
+                        teamLeftElsewhere()
                     }
                     ledger.cursor = max(ledger.cursor, change.seq)
                 }
@@ -629,75 +643,78 @@ final class SyncManager {
         return try? SyncTeamPayload.decode(data)
     }
 
-    /// A team another Mac on this account created or joined. A Mac on no
-    /// team joins it; a Mac on another team keeps that one. (A switch on
-    /// another Mac also deletes the old team's item, which takes this Mac
-    /// off it first, so it lands here with no team.)
-    private func adoptTeam(_ team: SyncTeamPayload, itemID: String) {
-        let defaults = UserDefaults.standard
-        let current = TeamSpace.shared.membership
-        if let current, current.teamID == team.teamID {
-            // Our own put coming back, or the same team: just remember it.
-            if defaults.string(forKey: Self.teamItemKey) == nil { defaults.set(itemID, forKey: Self.teamItemKey) }
-            return
-        }
-        guard current == nil else { return }
+    private func teamItemID(_ teamID: String, accountKey: Data) -> String {
+        SyncCrypto.itemID(accountKey: accountKey, app: Self.app, fileName: SyncTeamPayload.fileName(teamID: teamID))
+    }
+
+    /// A team another Mac on this account created or joined (the newest one
+    /// not yet taken). A Mac on no team joins it; a Mac on another team keeps
+    /// that one, and the candidate waits: if that Mac's team item is deleted
+    /// later (another Mac switched), this one has no team and adopts it then.
+    private func adoptTeam() async {
+        guard let token, let accountKey else { return }
+        let current = TeamSpace.shared.membership.map { teamItemID($0.teamID, accountKey: accountKey) }
+        guard let candidate = teamState.adoptable(currentItemID: current) else { return }
         do {
+            guard let blob = try await service.getItem(itemID: candidate, token: token),
+                  let team = Self.openTeam(blob, itemID: candidate, accountKey: accountKey) else {
+                teamState.resolveCandidate(as: nil)   // gone, or not a team after all
+                return
+            }
             try TeamSpace.shared.adopt(team)
-            defaults.set(itemID, forKey: Self.teamItemKey)
-            defaults.set((try? team.encoded()).map(SyncCrypto.sha256Hex), forKey: Self.teamHashKey)
-        } catch {}
+            teamState.resolveCandidate(as: candidate, hash: (try? team.encoded()).map(SyncCrypto.sha256Hex))
+        } catch {
+            // Offline, or the membership couldn't be saved: next pass.
+        }
     }
 
     /// The account's team item was deleted on another Mac: it left (or
     /// switched teams), and the account's membership goes with it.
     private func teamLeftElsewhere() {
-        UserDefaults.standard.removeObject(forKey: Self.teamItemKey)
-        UserDefaults.standard.removeObject(forKey: Self.teamHashKey)
         if TeamSpace.shared.membership != nil { TeamSpace.shared.leave(propagate: false) }
     }
 
-    /// Puts this Mac's team membership up as a sealed item (or takes it
-    /// down after Leave), so a new Mac and the web app have it.
+    /// Puts this Mac's team membership up as a sealed item, and deletes the
+    /// ones it no longer has (after Leave, or the old team after a switch).
+    /// A failed delete stays in `pendingDeletes` and is retried every pass,
+    /// so an old team item never lingers for other Macs to adopt.
     private func syncTeam() async {
         guard let token, let accountKey else { return }
-        let defaults = UserDefaults.standard
-        let storedID = defaults.string(forKey: Self.teamItemKey)
-        guard let membership = TeamSpace.shared.membership else {
-            guard let storedID else { return }
-            do {
-                try await service.deleteItem(itemID: storedID, token: token)
-            } catch SyncService.Failure.notFound {
-            } catch {
-                return   // offline or not writable: try again next pass
+        let membership = TeamSpace.shared.membership
+        if let membership {
+            let payload = SyncTeamPayload(membership)
+            let itemID = teamItemID(membership.teamID, accountKey: accountKey)
+            if let data = try? payload.encoded() {
+                let hash = SyncCrypto.sha256Hex(data)
+                if teamState.itemID != itemID || teamState.hash != hash {
+                    do {
+                        let blob = try SyncCrypto.seal(data, accountKey: accountKey, app: Self.app, itemID: itemID)
+                        _ = try await service.putItem(blob, itemID: itemID, token: token)
+                        teamState.put(itemID, hash: hash)
+                    } catch {
+                        // Offline or lapsed: the next pass tries again.
+                    }
+                }
             }
-            defaults.removeObject(forKey: Self.teamItemKey)
-            defaults.removeObject(forKey: Self.teamHashKey)
-            return
         }
-        let payload = SyncTeamPayload(membership)
-        let itemID = SyncCrypto.itemID(accountKey: accountKey, app: Self.app,
-                                       fileName: SyncTeamPayload.fileName(teamID: membership.teamID))
-        guard let data = try? payload.encoded() else { return }
-        let hash = SyncCrypto.sha256Hex(data)
-        if storedID == itemID, defaults.string(forKey: Self.teamHashKey) == hash { return }
-        do {
-            let blob = try SyncCrypto.seal(data, accountKey: accountKey, app: Self.app, itemID: itemID)
-            _ = try await service.putItem(blob, itemID: itemID, token: token)
-            if let storedID, storedID != itemID {
-                try? await service.deleteItem(itemID: storedID, token: token)
+        for id in teamState.toDelete(onTeam: membership != nil) {
+            do {
+                try await service.deleteItem(itemID: id, token: token)
+                teamState.deleted(id)
+            } catch SyncService.Failure.notFound {
+                teamState.deleted(id)
+            } catch {
+                // Offline: keep it and try again next pass.
             }
-            defaults.set(itemID, forKey: Self.teamItemKey)
-            defaults.set(hash, forKey: Self.teamHashKey)
-        } catch {
-            // Offline or lapsed: the next pass tries again.
         }
     }
 
     /// Where TeamSpace creates a team from this account; nil when Sync is
     /// off on this Mac.
+    /// Only while the account can write: a lapsed account (paused) would
+    /// get 402, so a license holder creates the old way instead.
     func teamCreate() -> TeamService.SyncCreate? {
-        guard stage == .on, let token else { return nil }
+        guard isWritable, let token else { return nil }
         return service.teamCreate(token: token)
     }
 
@@ -707,10 +724,15 @@ final class SyncManager {
               let secret = WebShareCrypto.dataFromBase64URL(membership.secret) else { return }
         run {
             guard let token = self.token else { return self.useDifferentEmail() }
-            let until = try await self.service.claimTeamYear(
+            let outcome = try await self.service.claimTeamYear(
                 teamID: membership.teamID, teamAccessToken: TeamCrypto.accessToken(secret: secret), token: token)
-            await self.continueSetup()
-            self.show("Sync is free until \(until.formatted(date: .abbreviated, time: .omitted)). Thanks for being on a team early.")
+            switch outcome {
+            case let .freeUntil(until):
+                await self.continueSetup()
+                self.show("Sync is free until \(until.formatted(date: .abbreviated, time: .omitted)). Thanks for being on a team early.")
+            case let .refused(reason):
+                self.show(reason, error: true)
+            }
         }
     }
 

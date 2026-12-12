@@ -174,15 +174,16 @@ struct SyncService: Sendable {
                                sessionToken: token)
     }
 
-    /// One free year of Sync for a member of a team from before Sync.
-    /// Returns when it ends. 404: not on offer; 403: the team is newer;
-    /// 409: the team's free seats are used up.
-    func claimTeamYear(teamID: String, teamAccessToken: String, token: String) async throws -> Date {
-        struct Reply: Decodable { let until: Double }
+    /// One free year of Sync for a member of a team from before Sync: when
+    /// it ends, or the server's reason it won't (not an eligible team, seats
+    /// used up, the year already used). Signed out throws `signedOut`.
+    func claimTeamYear(teamID: String, teamAccessToken: String, token: String) async throws -> TeamClaimReply.Outcome {
         var request = request("api/sync/teams/\(teamID)/claim", method: "POST", token: token)
         request.setValue(teamAccessToken, forHTTPHeaderField: "X-Team-Access")
-        let data = try await send(request, expecting: [200, 201])
-        return Date(timeIntervalSince1970: try JSONDecoder().decode(Reply.self, from: data).until)
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 401 { throw Failure.signedOut }
+        return TeamClaimReply.parse(status: status, body: data)
     }
 
     // MARK: Plumbing

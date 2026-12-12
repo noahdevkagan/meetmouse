@@ -13,8 +13,28 @@ const now = () => Math.floor(Date.now() / 1000);
 const teamID = "TEAMabcdefghijklmnopqr";
 const secret = Buffer.alloc(32, 7);
 
-function fixture(t) {
-  const { db, env } = makeEnv();
+// Teams already on the server when migration 0007 runs (its snapshot of
+// who gets a free year). `notes`: how many notes they had shared by then.
+function seedTeams(teams) {
+  return (db, file) => {
+    if (file !== "0007_team_sync.sql") return;
+    for (const { id, key, createdAt, notes = 1 } of teams) {
+      const body = createBody(key, id, "Example Co");
+      db.prepare(`INSERT INTO teams (id, access_hash, name_nonce, name_ciphertext, created_at)
+        VALUES (?, ?, ?, ?, ?)`).run(id, body.accessHash, body.nameNonce, body.nameCiphertext, createdAt);
+      for (let index = 0; index < notes; index += 1) {
+        const note = noteID(key, "member-1", `session_${index}.md`);
+        const sealed = seal(key, id, note, notePayload("Sam", "Weekly planning", "2026-11-01"));
+        db.prepare(`INSERT INTO team_notes (team_id, id, nonce, ciphertext, created_at, updated_at, expires_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`).run(id, note, sealed.nonce, sealed.ciphertext,
+          createdAt + 60, createdAt + 60, now() + 300 * DAY);
+      }
+    }
+  };
+}
+
+function fixture(t, { before = [] } = {}) {
+  const { db, env } = makeEnv({ beforeMigration: seedTeams(before) });
   Object.assign(env, { EMAIL_PROVIDER: "test", PUBLIC_BASE_URL: "https://meetmouse.com" });
   t.after(() => db.close());
   const req = (path, { method = "GET", body, session, team } = {}) =>
@@ -115,15 +135,14 @@ test("Sync accounts create teams and read them in the web app", async t => {
   assert.equal((await req(`/api/sync/teams/${teamID}/notes`, { session, team: secret })).status, 402);
 });
 
-test("free year of Sync for members of a team from before Sync", async t => {
-  const { db, env, req, signIn, legacyTeam } = fixture(t);
-  const cutoff = now() - DAY;
-  await legacyTeam(cutoff - 30 * DAY);
-  const { session, accountID } = await signIn();
-  const claim = (s = session) => req(`/api/sync/teams/${teamID}/claim`, { method: "POST", session: s, team: secret });
+const claimFor = (req, session, id = teamID, key = secret) =>
+  req(`/api/sync/teams/${id}/claim`, { method: "POST", session, team: key });
 
-  assert.equal((await claim()).status, 404, "not offered until TEAM_GRANT_CUTOFF is set");
-  env.TEAM_GRANT_CUTOFF = String(cutoff);
+test("free year of Sync for members of a team that shared notes before Sync", async t => {
+  const { db, env, req, signIn } = fixture(t, { before: [{ id: teamID, key: secret, createdAt: now() - 60 * DAY }] });
+  const { session, accountID } = await signIn();
+  const claim = (s = session) => claimFor(req, s);
+
   assert.equal((await req(`/api/sync/teams/${teamID}/claim`, { method: "POST", session })).status, 401);
   const first = await claim();
   assert.equal(first.status, 201);
@@ -153,18 +172,53 @@ test("free year of Sync for members of a team from before Sync", async t => {
   assert.equal((await claim(other.session)).status, 409);
 });
 
-test("teams made after the cutoff don't get a free year", async t => {
-  const { env, req, signIn, legacyTeam } = fixture(t);
-  await legacyTeam();
-  env.TEAM_GRANT_CUTOFF = String(now() - DAY);
+test("no free year for teams made after the migration, or that never shared a note", async t => {
+  const quiet = { id: "QUIETabcdefghijklmnopq", key: Buffer.alloc(32, 9), createdAt: now() - 60 * DAY, notes: 0 };
+  const { db, env, req, signIn, legacyTeam } = fixture(t, { before: [quiet] });
   const { session } = await signIn();
-  const reply = await req(`/api/sync/teams/${teamID}/claim`, { method: "POST", session, team: secret });
+  // Existed before, but nobody ever shared a note on it.
+  assert.equal((await claimFor(req, session, quiet.id, quiet.key)).status, 403);
+
+  // Legacy create needs no license: anyone can make a team and share a note
+  // after the deploy. Never eligible, even with created_at in the past.
+  await legacyTeam(now() - 400 * DAY);
+  const id = noteID(secret, "member-1", "session_2026-12-01_10-00.md");
+  const shared = await worker.fetch(new Request(`https://meetmouse.com/api/teams/${teamID}/notes/${id}`, {
+    method: "PUT", headers: { Authorization: "Bearer " + accessToken(secret) },
+    body: JSON.stringify(seal(secret, teamID, id, notePayload("Sam", "Weekly planning", "2026-12-01"))),
+  }), env);
+  assert.equal(shared.status, 201);
+  const reply = await claimFor(req, session);
   assert.equal(reply.status, 403);
+  assert.match((await reply.json()).error, /before Sync/);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sync_grants").get().n, 0);
 });
 
-test("legacy create closes with TEAMS_LEGACY_CREATE; old teams keep working", async t => {
+test("a free year that's over is never offered again as 'free until' a past date", async t => {
+  const { db, req, signIn } = fixture(t, { before: [{ id: teamID, key: secret, createdAt: now() - 500 * DAY }] });
+  const { session, accountID } = await signIn();
+  db.prepare(`INSERT INTO sync_grants (account_id, until, reason, team_id, created_at)
+    VALUES (?, ?, 'team', ?, ?)`).run(accountID, now() - DAY, teamID, now() - 366 * DAY);
+  const reply = await claimFor(req, session);
+  assert.equal(reply.status, 410);
+  const body = await reply.json();
+  assert.equal(body.until, undefined);
+  assert.match(body.error, /had your free year/);
+});
+
+test("the last free seat goes to one claim when several race for it", async t => {
+  const { db, env, req, signIn } = fixture(t, { before: [{ id: teamID, key: secret, createdAt: now() - 60 * DAY }] });
+  env.TEAM_GRANT_SEATS = "1";
+  const sessions = [];
+  for (const email of ["a@example.com", "b@example.com", "c@example.com"]) sessions.push((await signIn(email)).session);
+  const statuses = (await Promise.all(sessions.map(s => claimFor(req, s)))).map(reply => reply.status).sort();
+  assert.deepEqual(statuses, [201, 409, 409]);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sync_grants WHERE team_id = ?").get(teamID).n, 1);
+});
+
+test("legacy create stays open by default; the emergency switch still works", async t => {
   const { env, legacyTeam } = fixture(t);
-  await legacyTeam();
+  await legacyTeam();   // open with no setting: license holders without Sync
   env.TEAMS_LEGACY_CREATE = "closed";
   const other = createBody(Buffer.alloc(32, 8), "TEAMzyxwvutsrqponmlkji", "Another Co");
   const closed = await worker.fetch(new Request("https://meetmouse.com/api/teams/create", {

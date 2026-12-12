@@ -199,6 +199,26 @@ struct TeamTests {
         check(store.archived().count == 1 && store.archived().first?.teamName == "Acme Growth",
               "archiving the same team again replaces its entry")
 
+        // Teams are part of Sync: create through Sync only while the account
+        // can write; a license holder whose Sync lapsed uses the open legacy
+        // create instead of getting 402.
+        check(TeamService.CreateRoute.choose(syncWritable: true, hasLicense: false) == .sync,
+              "writable Sync creates through Sync")
+        check(TeamService.CreateRoute.choose(syncWritable: true, hasLicense: true) == .sync,
+              "writable Sync wins over a license")
+        check(TeamService.CreateRoute.choose(syncWritable: false, hasLicense: true) == .license,
+              "lapsed (paused) Sync with a license creates the old way")
+        check(TeamService.CreateRoute.choose(syncWritable: false, hasLicense: false) == .unavailable,
+              "no writable Sync and no license: no Create button")
+        check(TeamService.failure(status: 401, viaSync: true) == .syncSignedOut
+                && TeamService.failure(status: 402, viaSync: true) == .syncNeedsSubscription,
+              "401/402 on the Sync create are about Sync")
+        check(TeamService.failure(status: 401, viaSync: false) == .wrongLink
+                && TeamService.failure(status: 404, viaSync: false) == .notFound,
+              "the team API keeps its invite-link errors")
+        check(TeamService.failure(status: 429, viaSync: true) == nil,
+              "other statuses use the server's message")
+
         exit(failed ? 1 : 0)
     }
 }
