@@ -404,6 +404,30 @@ struct SyncLedger: Codable, Equatable, Sendable {
     var knownItemIDs: Set<String> { Set(entries.values.map(\.itemID)).union(knownRemote) }
 }
 
+/// Before every pass: is the account key this Mac holds still the account's?
+/// A missing envelope is usually another device's Start over in progress (it
+/// deletes the envelope, then puts a new one): this Mac stops and waits, and
+/// never creates an envelope on its own, or it would race that device.
+enum SyncKeyCheck: Equatable {
+    case current
+    /// A different envelope: the key here opens nothing. Ask for the new
+    /// recovery key.
+    case replaced
+    /// No envelope: reset on another device. Wait for the person.
+    case missing
+
+    static func decide(envelopeFingerprint: String?, localFingerprint: String?) -> SyncKeyCheck {
+        guard let envelopeFingerprint else { return .missing }
+        return envelopeFingerprint == localFingerprint ? .current : .replaced
+    }
+
+    /// Setup with no envelope on the server: make one only when no reset
+    /// from elsewhere is pending (or the person chose "Set up again").
+    static func mayCreateEnvelope(resetElsewherePending: Bool) -> Bool {
+        !resetElsewherePending
+    }
+}
+
 /// Restore on a new Mac: which remote items to fetch, and whether a fetched
 /// meeting should be written or is already here.
 enum SyncRestore {

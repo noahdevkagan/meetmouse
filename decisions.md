@@ -2859,3 +2859,19 @@ no SwiftUI environment.
 - **Web sign-in returns an HttpOnly cookie (`cookie: true` on verify), refused cross-origin**
   so script on the page never sees the session token and another site can't log a visitor
   into the attacker's account (login CSRF).
+
+## 2026-12-11 — Sync: no envelope = wait, never create (Rhino port review)
+
+- **A missing envelope mid-sync stops Sync; it never creates one.** A 404 from
+  `/api/sync/key` is usually another Mac's Start over between its DELETE and its PUT. The old
+  `keyStillCurrent` called `continueSetup`, which made a new envelope + recovery key, so the
+  Mac that started over got a 409 and was asked for a key it never saw. Now `SyncKeyCheck`
+  (SyncCore) decides: `.missing` → stage `.resetElsewhere` + persisted `syncResetElsewhere`;
+  `.replaced` → straight to `.enterRecoveryKey`. While the flag is set, `continueSetup` with
+  no envelope shows `.resetElsewhere` instead of creating one; only "Set up again from this
+  Mac…" (with a confirm), Start over here, a new envelope appearing, or signing in with a
+  different email clears it. Same fix as Rhino 4c6e381.
+- **In-flight upload/delete ledger race not ported.** Here a delete that arrives during a
+  first upload is lost from the queue, but the next scan queues a delete for any tracked file
+  gone from disk, so it self-heals within one pass. Rhino needed the `uploading` marker
+  because its scan can't tell a delete from retention.

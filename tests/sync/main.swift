@@ -210,6 +210,20 @@ struct SyncTests {
         check(SyncRestore.decide(evil, existingFileNames: [], existingImportMarkers: [:]) == .unsafe,
               "a path outside the folder is refused")
 
+        // Key check before every pass (review fix: a 404 mid-sync is usually
+        // another Mac's Start over between its delete and its put).
+        check(SyncKeyCheck.decide(envelopeFingerprint: "a", localFingerprint: "a") == .current, "same envelope: keep syncing")
+        check(SyncKeyCheck.decide(envelopeFingerprint: "b", localFingerprint: "a") == .replaced,
+              "new envelope: straight to the recovery key step")
+        check(SyncKeyCheck.decide(envelopeFingerprint: nil, localFingerprint: "a") == .missing,
+              "no envelope (Start over in progress elsewhere): wait, don't create one")
+        check(SyncKeyCheck.decide(envelopeFingerprint: "a", localFingerprint: nil) == .replaced,
+              "no local fingerprint: the key here isn't the account's")
+        check(!SyncKeyCheck.mayCreateEnvelope(resetElsewherePending: true),
+              "setup never creates an envelope while a reset from elsewhere is pending")
+        check(SyncKeyCheck.mayCreateEnvelope(resetElsewherePending: false),
+              "first setup (or Set up again) creates one")
+
         if failed {
             print("SYNC GATE FAILED")
             exit(1)
