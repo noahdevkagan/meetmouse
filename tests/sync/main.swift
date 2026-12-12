@@ -23,10 +23,21 @@ struct SyncTests {
         let id = SyncCrypto.itemID(accountKey: accountKey, app: "meetmouse",
                                    fileName: "2026-01-02T10-00_demo.md")
         check(id == "5Xvq7xibLB8LR49xYwt24A", "item id matches WebCrypto", id)
-        // Same vectors as web-share/test/app.test.mjs (the web app's pairing link).
-        let pairing = SyncCrypto.webPairingURL(accountKey: accountKey, base: URL(string: "https://meetmouse.com/")!)
-        check(pairing?.absoluteString == "https://meetmouse.com/app#pair=7aH-bMMP_JwPySR1KUpMoMtE2rNNGxQpdZUtXd8h4zE",
-              "web pairing link carries the items key", pairing?.absoluteString ?? "nil")
+        // Same vectors as web-share/test/app.test.mjs (the one-time pairing).
+        let secret = Data((0x40...0x5f).map { UInt8($0) })
+        let wrapped = try SyncCrypto.sealPairing(accountKey: accountKey, secret: secret,
+                                                 nonce: AES.GCM.Nonce(data: Data((0xa0...0xab).map { UInt8($0) })))
+        check(wrapped == "oKGio6SlpqeoqaqrtI9N3DNo2gUqMVLu_3-QptCQGG0z6s2GXIqzV0uYTyN2Hz3fSeQwweNpzWQTtrOn",
+              "pairing seals the items key under the one-time secret", wrapped)
+        let webApp = SyncCrypto.webAppBase(apiBase: URL(string: "https://meetmouse.com")!)
+        let pairing = SyncCrypto.webPairingURL(webApp: webApp, pairingID: "AAAAAAAAAAAAAAAAAAAAAA", secret: secret)
+        check(pairing?.absoluteString
+              == "https://app.meetmouse.com/#pair=AAAAAAAAAAAAAAAAAAAAAA.QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
+              "pairing link carries only the id and the secret", pairing?.absoluteString ?? "nil")
+        check(!(pairing?.absoluteString ?? "").contains("7aH-bMMP_JwPySR1KUpMoMtE2rNNGxQpdZUtXd8h4zE"),
+              "the items key is not in the link")
+        let local = SyncCrypto.webAppBase(apiBase: URL(string: "http://localhost:8787")!)
+        check(local.absoluteString == "http://localhost:8787", "a local Worker serves the web app itself")
         check(id.count == 22, "item id is 22 characters (the Worker's route shape)")
         check(SyncCrypto.itemID(accountKey: accountKey, app: "rhino", fileName: "2026-01-02T10-00_demo.md") != id,
               "the same file name in another app is another item")

@@ -2827,18 +2827,35 @@ no SwiftUI environment.
   only changed files are read and hashed every 5 minutes.
 - **Sync Keychain items are AfterFirstUnlockThisDeviceOnly**, so uploads continue while the
   screen is locked; never synchronizable.
-- **Sync web app lives at meetmouse.com/app, not app.meetmouse.com** (PR 3, Dec 11). The
-  session cookie is host-only on meetmouse.com, sign-in links use PUBLIC_BASE_URL, and the
-  Worker already owns meetmouse.com/api/*; a subdomain would need its own cookie and routes.
-  app.meetmouse.com can redirect to /app later.
+- **Sync web app lives on its own origin, app.meetmouse.com** (PR 3 review, Dec 11; reverses
+  the earlier "meetmouse.com/app" call, Noah's decision). meetmouse.com also serves the share
+  pages (/p/, /t/), which render user content; one XSS there, on the same origin, could read
+  the web app's IndexedDB (the items key, usable even though non-extractable) and ride its
+  session cookie. On its own origin neither is reachable. The session cookie is host-only on
+  app.meetmouse.com and ignored on meetmouse.com (`cookie: true` verify is refused there);
+  app.meetmouse.com answers only the page, its assets and /api/auth|me|billing|sync,
+  /auth/*, /billing/* (404 otherwise); meetmouse.com/app 301s there (the fragment survives).
+  Web sign-in links and web Checkout/portal returns use APP_BASE_URL. Declared in
+  wrangler.toml as a Custom Domain (Cloudflare creates DNS + cert on deploy). The Macs keep
+  calling meetmouse.com/api/*.
 - **The browser holds only the items key, never the account or recovery key.** It can decrypt
   items but can't open the envelope or derive item IDs, so a stolen browser profile can't
   re-key anything. Imported non-extractable into IndexedDB; Lock/Sign out delete it.
-- **Mac → browser pairing is a link with the items key in the URL fragment**
-  (`/app#pair=…`, "Open on the web" button and a QR that hides after 60 s). The Mac drops the
-  recovery key after "I saved it", so pairing can't reuse it; fragments never reach the
-  server, and the page strips it from the address bar at once. Trade-off: the QR shows a key
-  on screen, so the UI says to show it only to your own phone.
+- **Mac → browser pairing is one-time** (PR 3 review, Dec 11; replaces "the items key in
+  the fragment"). The old link kept the permanent items key in browser history and history
+  sync for good. Now the Mac seals the items key under a fresh 32-byte secret
+  (HKDF "meetmouse-sync-pairing-v1", AES-GCM, vector in tests/sync + test/app.test.mjs),
+  parks it at `POST /api/sync/pairings`, and the link/QR is
+  `app.meetmouse.com/#pair=<id>.<secret>`. `GET /api/sync/pairings/<id>` hands the sealed bytes
+  out once, to the same account, within 10 minutes (max 10 open per account, swept daily).
+  The server alone can't open them; the secret alone opens nothing once used. A new pairing
+  in an already-unlocked tab drops the old key and checks the new one against the account.
+- **Lapse time comes from the move out of active/trialing/past_due, stored as
+  `subscriptions.lapsed_at`** (migration 0006), not `updated_at`, which any later webhook
+  (metadata, a late cancel note) moved, extending the 30-day read window. Old rows fall back
+  to period end + grace. `incomplete`/`incomplete_expired` (never paid) get no read window.
+- **The paywall offers the trial only when `/api/me.trial_available`** (no subscription ever
+  on the account), matching Checkout, which gives one trial per account.
 - **Web sign-in returns an HttpOnly cookie (`cookie: true` on verify), refused cross-origin**
   so script on the page never sees the session token and another site can't log a visitor
   into the attacker's account (login CSRF).

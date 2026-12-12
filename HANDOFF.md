@@ -7,21 +7,26 @@ The durable "why" behind choices goes in `decisions.md`, not here.
 
 ## Current state (2026-12-11): Mouse+Rhino Sync PR 3, web app (branch sync-web, draft, base sync-meetmouse)
 
-meetmouse.com/app: sign in by email code (HttpOnly cookie), unlock by Mac pairing link/QR or
-recovery key, meetings list newest first, client-side search, meeting page (notes, transcript,
-pre-call), copy/download markdown, paywall + 30-day lapsed read banner. Read-only.
+app.meetmouse.com (own origin; meetmouse.com/app 301s there): sign in by email code
+(host-only HttpOnly cookie), unlock by one-time Mac pairing link/QR or recovery key, meetings
+list newest first, client-side search, meeting page, copy/download markdown, paywall (trial
+wording only if `trial_available`) + 30-day lapsed read banner. Read-only.
 
-- Worker: `src/app.html`, `app.css`, `app.js.txt`, `app-core.js.txt`; routes in index.js
-  (`/app`, `/app/assets/*`), wrangler routes `meetmouse.com/app` + `/app/*`.
-- Server: verify `cookie:true` (same-origin), `/api/me.sync {read, write, read_until}`,
-  checkout `returnTo:"web"`, sign-in email wording for app "web".
-- Mac: Settings → Sync "Open on the web" + "Show QR code for your phone"
-  (`SyncCrypto.webPairingURL`, vector in tests/sync).
-- Tests: `npm test` (77 incl. test/app.test.mjs), tests/sync/run.sh, xcodebuild OK,
-  `NODE_PATH=~/sloth-main/node_modules node test/e2e-app.mjs` passes (screenshots in
-  web-share/screenshots/, gitignored).
-- Untested: real wrangler dev / production cookies on meetmouse.com, real Stripe checkout
-  return, scanning the QR with a real phone, Safari/iOS IndexedDB CryptoKey storage.
+- Review fixes (Dec 11): single in-flight load + generation counter (row click / Lock
+  mid-load), #pair= in an unlocked tab re-verifies, Imported Notes + unknown sections,
+  one-time pairing (`/api/sync/pairings`, migration 0006 `sync_pairings`), app origin,
+  `lapsed_at` (0006), sign-in try/catch, recovery form/lock button visibility, portal +
+  checkout return to the app with /api/me retry.
+- Worker: index.js `serveApp` + `APP_HOST_ROUTES`; wrangler `app.meetmouse.com`
+  custom_domain + `APP_BASE_URL`; sync.js pairing endpoints; accounts.js `isAppHost`.
+- Mac: Settings → Sync "Open on the web" / QR each make a fresh pairing
+  (`SyncManager.makeWebPairingURL`, `SyncCrypto.sealPairing`, vector in tests/sync).
+- Tests: `npm test` (83), tests/sync/run.sh, xcodebuild OK, e2e-app.mjs passes (mid-load
+  click, Lock mid-load, pairing reuse, paywall both ways; screenshots in web-share/screenshots/).
+- Noah before deploy: no existing DNS record for app.meetmouse.com (deploy creates it),
+  apply migration 0006, Stripe needs nothing new (return URLs are per-session).
+- Untested: real deploy of the custom domain, production cookies, real Stripe return,
+  a real phone scanning the QR, Safari/iOS IndexedDB CryptoKey storage.
 - Next: PR 4 Rhino sync, PR 5 Teams.
 
 ## Current state (2026-12-11): Mouse+Rhino Sync PR 2, MeetMouse sync (branch sync-meetmouse, draft, base sync-accounts)

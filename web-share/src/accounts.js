@@ -13,7 +13,10 @@
 //       trades for a session: POST /api/auth/exchange {grant, verifier, device?}.
 //       `challenge` = base64url(SHA-256(verifier)), PKCE-style, so another app
 //       that registered the same URL scheme can't use an intercepted grant.
-//       With no return URL (or a meetmouse.com one) the browser gets a cookie.
+//       With no return URL (or a web one) the browser gets a cookie, on the
+//       web app's own origin only (app.meetmouse.com, APP_BASE_URL): web
+//       sign-in links point there, and a web link opened on meetmouse.com is
+//       sent there before it is used.
 import { sha256Base64URL } from "./core.js";
 import { EmailNotConfigured, sendEmail, signInEmail } from "./email.js";
 import { entitlement, lapsedAt, READ_AFTER_LAPSE_DAYS, syncAccess } from "./entitlement.js";
@@ -28,6 +31,8 @@ export const MAX_STARTS_PER_REQUESTER_PER_HOUR = 5;
 export const MAX_STARTS_PER_EMAIL_PER_HOUR = 30;
 export const SESSION_COOKIE = "mm_session";
 const APPS = new Set(["meetmouse", "rhino", "web"]);
+export const DEFAULT_APP_BASE_URL = "https://app.meetmouse.com";
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1"]);
 const MAX_REQUEST_BYTES = 8 * 1024;
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -68,6 +73,26 @@ export function validReturnURL(value) {
     return false;
   }
 }
+
+/// The web app's origin. It has a host of its own so script on the share
+/// pages (meetmouse.com/p/, /t/) can never reach its session cookie or the
+/// items key it keeps in IndexedDB.
+export function appOrigin(env) {
+  try {
+    return new URL(env?.APP_BASE_URL || DEFAULT_APP_BASE_URL).origin;
+  } catch {
+    return DEFAULT_APP_BASE_URL;
+  }
+}
+
+/// `wrangler dev` and the browser tests serve every route on one local origin.
+export const isLocalHost = url => LOCAL_HOSTS.has(url.hostname);
+
+/// Requests to the web app's origin: the only place a session cookie is set or honored.
+export const isAppHost = (url, env) => url.origin === appOrigin(env) || isLocalHost(url);
+
+/// Where the web app lives, seen from this request.
+export const webAppBase = (env, url) => (isLocalHost(url) ? url.origin : appOrigin(env));
 
 const isAppReturn = value => typeof value === "string" && /^(meetmouse|rhino):\/\//.test(value);
 
@@ -142,7 +167,10 @@ async function startSignIn(request, env, url, reply) {
   ).bind(id, email, await sha256Base64URL(token), await sha256Base64URL(`${id}:${code}`),
     app, body.returnUrl || null, challenge, requester, time, time + LOGIN_TTL_SECONDS).run();
 
-  const base = env.PUBLIC_BASE_URL ?? url.origin;
+  // Web sign-ins redeem on the web app's origin, where the cookie belongs.
+  const base = isAppReturn(body.returnUrl) || (app !== "web" && !body.returnUrl)
+    ? env.PUBLIC_BASE_URL ?? url.origin
+    : webAppBase(env, url);
   try {
     await sendEmail(env, signInEmail({ to: email, code, app, link: `${base}/auth/link?t=${token}` }),
       { idempotencyKey: id });
@@ -187,7 +215,9 @@ async function verifyCode(request, env, url, reply) {
   // Only from our own pages: otherwise a site could post the attacker's
   // own code and sign the visitor's browser into the attacker's account.
   const wantsCookie = body.cookie === true;
-  if (wantsCookie && request.headers.get("origin") !== url.origin) return reply.error("Sign in from MeetMouse's own page.", 403);
+  if (wantsCookie && (request.headers.get("origin") !== url.origin || !isAppHost(url, env))) {
+    return reply.error("Sign in from MeetMouse's own page.", 403);
+  }
   const email = normalizeEmail(body.email);
   const code = typeof body.code === "string" ? body.code.replace(/\s/g, "") : "";
   if (!email || !/^\d{6}$/.test(code)) return reply.error("Enter the 6-digit code from the email.", 400);
@@ -300,6 +330,11 @@ async function redeemLink(request, env, url, reply) {
     "SELECT id, email, return_url, challenge, expires_at, used_at FROM login_tokens WHERE token_hash = ?1",
   ).bind(await sha256Base64URL(token)).first();
   if (!row || row.used_at !== null || Number(row.expires_at) <= time) return expired();
+  // A browser sign-in only means something on the web app's origin (the
+  // cookie is host-only there). Send it there, unspent, to click again.
+  if (!isAppReturn(row.return_url) && !isAppHost(url, env)) {
+    return reply.redirect(`${appOrigin(env)}/auth/link?t=${token}`, 303);
+  }
   const used = await env.DB.prepare(
     "UPDATE login_tokens SET used_at = ?2 WHERE id = ?1 AND used_at IS NULL",
   ).bind(row.id, time).run();
@@ -316,17 +351,17 @@ async function redeemLink(request, env, url, reply) {
   const account = await findOrCreateAccount(env, row.email);
   const session = await createSession(env, account.id, null);
   const cookie = sessionCookie(session.token);
-  if (row.return_url) return reply.redirect(row.return_url, 303, { "Set-Cookie": cookie });
-  return reply.html(page("Signed in", "<h1>You're signed in</h1><p>You can close this tab.</p>"), 200,
-    { "Set-Cookie": cookie });
+  return reply.redirect(row.return_url || `${webAppBase(env, url)}/`, 303, { "Set-Cookie": cookie });
 }
 
-function sessionToken(request, url) {
+function sessionToken(request, env, url) {
   const authorization = request.headers.get("authorization") ?? "";
   if (authorization.startsWith("Bearer ")) return { token: authorization.slice(7), viaCookie: false };
   const cookie = request.headers.get("cookie") ?? "";
   const match = cookie.match(new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([A-Za-z0-9_-]{43})`));
-  if (!match) return null;
+  // Only the web app's origin uses cookies; elsewhere (meetmouse.com, where
+  // the share pages live) a stray one is ignored.
+  if (!match || !isAppHost(url, env)) return null;
   // A cookie rides along on cross-site requests; only same-origin writes count.
   if (request.method !== "GET" && request.headers.get("origin") !== url.origin) return null;
   return { token: match[1], viaCookie: true };
@@ -334,7 +369,7 @@ function sessionToken(request, url) {
 
 /// The signed-in account for this request, or null.
 export async function authenticate(request, env, url) {
-  const found = sessionToken(request, url);
+  const found = sessionToken(request, env, url);
   if (!found || !/^[A-Za-z0-9_-]{43}$/.test(found.token)) return null;
   const tokenHash = await sha256Base64URL(found.token);
   const time = now();
@@ -357,7 +392,8 @@ async function me(request, env, url, reply) {
   const account = await authenticate(request, env, url);
   if (!account) return reply.error("Sign in required.", 401);
   const subscription = await env.DB.prepare(
-    `SELECT plan, status, current_period_end, cancel_at_period_end, past_due_since, founder, updated_at
+    `SELECT stripe_subscription_id, plan, status, current_period_end, cancel_at_period_end, past_due_since,
+       founder, lapsed_at
      FROM subscriptions WHERE account_id = ?1`,
   ).bind(account.accountID).first();
   const apps = await env.DB.prepare(
@@ -376,6 +412,9 @@ async function me(request, env, url, reply) {
     cancel_at_period_end: Boolean(subscription?.cancel_at_period_end),
     founder: Boolean(subscription?.founder),
     apps: (apps.results ?? []).map(row => row.app),
+    // One free trial per account (billing.js checkout): the paywall only
+    // promises one when Checkout will give it.
+    trial_available: !subscription?.stripe_subscription_id,
     // Synced items stay readable for 30 days after Sync lapses (web app).
     sync: {
       read: access.read,

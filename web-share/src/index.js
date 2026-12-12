@@ -13,9 +13,9 @@ import {
   appSumoUrl, landingHTML, latestDMG, recordReferralClick, referralCount, referralRoute, statusHTML,
 } from "./referrals.js";
 import { handleTeam, isTeamPagePath, sweepExpiredTeamNotes, teamRoute } from "./teams.js";
-import { handleAccounts, sweepExpiredAuth } from "./accounts.js";
+import { appOrigin, handleAccounts, isAppHost, isLocalHost, sweepExpiredAuth } from "./accounts.js";
 import { handleBilling } from "./billing.js";
-import { handleSync } from "./sync.js";
+import { handleSync, sweepExpiredPairings } from "./sync.js";
 
 export { shareIDFromPath, sha256Base64URL, validateCreateBody } from "./core.js";
 
@@ -230,18 +230,36 @@ function serveViewerAsset(pathname) {
       "Content-Type": "text/javascript; charset=utf-8",
     });
   }
-  const app = {
-    "/app/assets/app-v1.css": [appCSS, "text/css"],
-    "/app/assets/app-v1.js": [appJS, "text/javascript"],
-    "/app/assets/core-v1.js": [appCoreJS, "text/javascript"],
-  }[pathname];
-  if (app) {
-    return response(app[0], 200, {
-      "Cache-Control": "public, max-age=3600",
-      "Content-Type": `${app[1]}; charset=utf-8`,
+  return null;
+}
+
+// ---- Sync web app (app.meetmouse.com) ---------------------------------------
+//
+// Its own origin, so script on the share pages (meetmouse.com/p/, /t/) can't
+// reach its session cookie or the items key in its IndexedDB. That origin
+// answers only the page, its assets and the account/sync API; anything else
+// is 404, so no other page ever runs there. meetmouse.com/app redirects.
+const APP_HOST_ROUTES = /^\/(api\/(auth|billing|sync)\/|api\/me$|auth\/|billing\/)/;
+
+function serveApp(pathname) {
+  if (pathname === "/" || pathname === "/index.html") {
+    return response(appHTML, 200, {
+      "Cache-Control": "no-store",
+      // Own scripts and styles only, connect to this origin only.
+      "Content-Security-Policy": contentSecurityPolicy,
+      "Content-Type": "text/html; charset=utf-8",
     });
   }
-  return null;
+  const asset = {
+    "/assets/app-v1.css": [appCSS, "text/css"],
+    "/assets/app-v1.js": [appJS, "text/javascript"],
+    "/assets/core-v1.js": [appCoreJS, "text/javascript"],
+  }[pathname];
+  if (!asset) return null;
+  return response(asset[0], 200, {
+    "Cache-Control": "public, max-age=3600",
+    "Content-Type": `${asset[1]}; charset=utf-8`,
+  });
 }
 
 const teamReply = {
@@ -291,6 +309,21 @@ export default {
   async fetch(request, env) {
     try {
       const url = new URL(request.url);
+      // Local dev (wrangler dev, browser tests) serves both hosts on one origin.
+      const local = isLocalHost(url);
+      if (isAppHost(url, env)) {
+        if (request.method === "GET") {
+          const app = serveApp(url.pathname);
+          if (app) return app;
+        }
+        if (!local && !APP_HOST_ROUTES.test(url.pathname)) return error("Not found.", 404);
+      }
+      if ((request.method === "GET" || request.method === "HEAD")
+          && (url.pathname === "/app" || url.pathname.startsWith("/app/"))) {
+        // The fragment (#m/…) survives the redirect.
+        return new Response(null, { status: 301, headers: {
+          ...securityHeaders, Location: `${local ? "" : appOrigin(env)}/`, "Cache-Control": "no-store" } });
+      }
       const asset = serveViewerAsset(url.pathname);
       if (asset && request.method === "GET") return asset;
 
@@ -303,15 +336,6 @@ export default {
       }
       if (request.method === "GET" && isTeamPagePath(url.pathname)) {
         return response(teamHTML, 200, {
-          "Cache-Control": "no-store",
-          "Content-Security-Policy": contentSecurityPolicy,
-          "Content-Type": "text/html; charset=utf-8",
-        });
-      }
-      // Sync web app: one page, routes in the fragment. Same strict CSP as
-      // the viewers (own scripts and styles only, connect to this origin).
-      if (request.method === "GET" && (url.pathname === "/app" || url.pathname === "/app/")) {
-        return response(appHTML, 200, {
           "Cache-Control": "no-store",
           "Content-Security-Policy": contentSecurityPolicy,
           "Content-Type": "text/html; charset=utf-8",
@@ -360,5 +384,6 @@ export default {
     );
     context.waitUntil(sweepExpiredTeamNotes(env, now));
     context.waitUntil(sweepExpiredAuth(env, now));
+    context.waitUntil(sweepExpiredPairings(env, now));
   },
 };

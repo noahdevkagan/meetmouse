@@ -158,25 +158,34 @@ and deletes keep working for 30 days after Sync lapses so people can export.
 The sealing format (AES-GCM, HKDF recovery wrap) is pinned by shared vectors
 in `test/sync.test.mjs` and `tests/sync` (the Mac side).
 
-## Sync web app (`/app`)
+## Sync web app (`app.meetmouse.com`)
 
-`meetmouse.com/app` reads synced meetings in any browser, phone included.
+`app.meetmouse.com` reads synced meetings in any browser, phone included. Its
+own origin, so nothing on meetmouse.com's share pages can reach its cookie or
+key: there it serves only `/`, `/assets/*` and the account/sync API (404
+otherwise); `meetmouse.com/app` 301s to it. `APP_BASE_URL` in wrangler.toml;
+locally (localhost) both share one origin.
 One page (`src/app.html`, `app.css`, `app.js.txt`) plus `app-core.js.txt`,
 the DOM-free format code the tests import. Same strict CSP as the viewers.
 
 - **Sign in:** the email code flow with `app: "web"`; `POST /api/auth/verify`
   with `cookie: true` (same-origin only) sets the HttpOnly `mm_session` cookie
-  instead of returning a token.
+  instead of returning a token (only on the app origin; host-only cookie).
 - **Unlock:** the browser keeps only the *items key* (AES-GCM, imported
-  non-extractable, in IndexedDB). It comes from the Mac's pairing link or QR
-  (`/app#pair=<items key>`, the fragment never reaches the server) or from the
+  non-extractable, in IndexedDB). It comes from the Mac's one-time pairing link
+  or QR (`/#pair=<id>.<secret>`: the Mac seals the items key under the secret,
+  `POST /api/sync/pairings {wrapped}` → `{id, expires_at}`; the page fetches
+  `GET /api/sync/pairings/<id>` once, same account, within 10 minutes) or from the
   recovery key typed on the page (HKDF → envelope → account key → items key;
   the account key is dropped). Lock or sign out deletes it.
 - **Access:** `/api/me` has `sync: {read, write, read_until}`; lapsed accounts
-  read for 30 days with a Restart Sync banner, others see the paywall
-  (`POST /api/billing/checkout` with `returnTo: "web"` comes back to `/app`).
+  read for 30 days from `lapsed_at` with a Restart Sync banner, others see the
+  paywall (trial wording only if `/api/me.trial_available`; `POST
+  /api/billing/checkout` and `/portal` with `returnTo: "web"` come back to the
+  app, which waits briefly for the webhook after `?checkout=done`).
 - **Read-only:** list (newest first), search over decrypted text in memory,
-  meeting page (notes, transcript, pre-call context), copy/download markdown.
+  meeting page (notes or imported notes, transcript, pre-call context, any
+  other section by name; Nudges hidden), copy/download markdown.
 
 Tests: `test/app.test.mjs` (shared vectors, CSP, cookie sign-in, `/api/me`).
 Browser e2e, not in `npm test`:

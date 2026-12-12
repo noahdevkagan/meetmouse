@@ -14,6 +14,9 @@ import Foundation
 //   wrap key   = HKDF-SHA256(recoveryKey, salt(16), "meetmouse-sync-recovery-v1")
 //   envelope   = {v:1, salt, nonce, ciphertext}: the account key sealed with
 //                the wrap key, AAD "meetmouse-sync-envelope-v1"
+//   pairing    = nonce(12) ‖ AES-GCM(items key) ‖ tag(16) under
+//                HKDF-SHA256(one-time secret(32), no salt, "meetmouse-sync-pairing-v1"),
+//                AAD "meetmouse-sync-pairing-v1"; link = <web app>/#pair=<id>.<secret>
 
 enum SyncError: Error, Equatable {
     case badBlob
@@ -96,11 +99,39 @@ enum SyncCrypto {
         }
     }
 
-    /// Opens the web app already unlocked: the items key (not the account
-    /// key, so the browser can read items but not derive item IDs or open
-    /// the envelope) rides in the fragment, which browsers never send.
-    static func webPairingURL(accountKey: Data, base: URL) -> URL? {
-        URL(string: "app#pair=\(base64URL(itemsKey(accountKey: accountKey)))", relativeTo: base)?.absoluteURL
+    // One-time pairing: opens the web app already unlocked. The items key
+    // (not the account key: the browser can read items but not derive item
+    // IDs or open the envelope) is sealed under a fresh random secret and
+    // parked on the server for one fetch within 10 minutes; the link's
+    // fragment (never sent to the server) carries only the pairing id and
+    // the secret. Once used or expired, a copy of the link in browser
+    // history opens nothing.
+
+    static let pairingLabel = "meetmouse-sync-pairing-v1"
+
+    static func pairingKey(secret: Data) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: secret), salt: Data(),
+                               info: Data(pairingLabel.utf8), outputByteCount: 32)
+    }
+
+    /// base64url(nonce ‖ ciphertext ‖ tag), 80 characters.
+    static func sealPairing(accountKey: Data, secret: Data,
+                            nonce: AES.GCM.Nonce = AES.GCM.Nonce()) throws -> String {
+        let box = try AES.GCM.seal(itemsKey(accountKey: accountKey), using: pairingKey(secret: secret),
+                                   nonce: nonce, authenticating: Data(pairingLabel.utf8))
+        return base64URL(Data(nonce) + box.ciphertext + box.tag)
+    }
+
+    static func webPairingURL(webApp: URL, pairingID: String, secret: Data) -> URL? {
+        URL(string: "/#pair=\(pairingID).\(base64URL(secret))", relativeTo: webApp)?.absoluteURL
+    }
+
+    /// The web app has its own origin, app.meetmouse.com (so nothing on
+    /// meetmouse.com's share pages can reach its key). A local Worker
+    /// (MC_SYNC_API_BASE_URL=http://localhost:8787) serves both on one origin.
+    static func webAppBase(apiBase: URL) -> URL {
+        let local = ["localhost", "127.0.0.1"].contains(apiBase.host ?? "")
+        return local ? apiBase : URL(string: "https://app.meetmouse.com")!
     }
 
     static func base64URL(_ data: Data) -> String {

@@ -5,8 +5,8 @@
 // Config (see README "Sync accounts"): STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET,
 // STRIPE_PRICE_MONTHLY, STRIPE_PRICE_ANNUAL, optional STRIPE_FOUNDER_PROMO_ID.
 // Live keys (sk_live_/rk_live_) are refused unless STRIPE_LIVE = "true".
-import { authenticate, page, readJSON } from "./accounts.js";
-import { entitlement } from "./entitlement.js";
+import { authenticate, page, readJSON, webAppBase } from "./accounts.js";
+import { entitlement, LIVE_STATUSES, nextLapsedAt } from "./entitlement.js";
 
 export const TRIAL_DAYS = 14;
 export const SIGNATURE_TOLERANCE_SECONDS = 300;
@@ -97,7 +97,6 @@ function periodEnd(subscription) {
   return subscription.current_period_end ?? subscription.items?.data?.[0]?.current_period_end ?? null;
 }
 
-const LIVE_STATUSES = new Set(["active", "trialing", "past_due"]);
 // Statuses where a new Checkout would make a second subscription: send the
 // person to the Portal instead. "incomplete" is a first payment still in
 // progress (e.g. 3-D Secure), which becomes active or expires on its own.
@@ -120,7 +119,7 @@ export async function applySubscription(env, subscription, eventCreated, { fresh
   const accountID = await accountForSubscription(env, subscription);
   if (!accountID) return "unknown-account";
   const existing = await env.DB.prepare(
-    "SELECT stripe_subscription_id, status, past_due_since, event_created_at FROM subscriptions WHERE account_id = ?1",
+    "SELECT stripe_subscription_id, status, past_due_since, lapsed_at, event_created_at FROM subscriptions WHERE account_id = ?1",
   ).bind(accountID).first();
   // Events can arrive out of order, and several can share one `created`
   // second, so the guard alone can't order them. Callers pass the state
@@ -141,10 +140,11 @@ export async function applySubscription(env, subscription, eventCreated, { fresh
     ? (existing?.stripe_subscription_id === subscription.id && existing.past_due_since !== null
       ? Number(existing.past_due_since) : eventCreated)
     : null;
+  const lapsed = nextLapsedAt(existing, subscription.status, eventCreated, env);
   await env.DB.prepare(
     `INSERT INTO subscriptions (account_id, stripe_customer_id, stripe_subscription_id, plan, status,
-       current_period_end, cancel_at_period_end, past_due_since, founder, event_created_at, updated_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+       current_period_end, cancel_at_period_end, past_due_since, founder, event_created_at, updated_at, lapsed_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
      ON CONFLICT (account_id) DO UPDATE SET
        stripe_customer_id = excluded.stripe_customer_id,
        stripe_subscription_id = excluded.stripe_subscription_id,
@@ -152,10 +152,11 @@ export async function applySubscription(env, subscription, eventCreated, { fresh
        current_period_end = excluded.current_period_end,
        cancel_at_period_end = excluded.cancel_at_period_end,
        past_due_since = excluded.past_due_since, founder = excluded.founder,
-       event_created_at = excluded.event_created_at, updated_at = excluded.updated_at`,
+       event_created_at = excluded.event_created_at, updated_at = excluded.updated_at,
+       lapsed_at = excluded.lapsed_at`,
   ).bind(accountID, idOf(subscription.customer), subscription.id, planFor(env, subscription),
     subscription.status, periodEnd(subscription), subscription.cancel_at_period_end ? 1 : 0,
-    pastDueSince, subscription.metadata?.founder === "1" ? 1 : 0, storedEventAt, now()).run();
+    pastDueSince, subscription.metadata?.founder === "1" ? 1 : 0, storedEventAt, now(), lapsed).run();
   return "applied";
 }
 
@@ -256,6 +257,18 @@ function baseURL(env, url) {
   return env.PUBLIC_BASE_URL ?? url.origin;
 }
 
+/// Where Stripe sends the person back: the web app comes back to itself
+/// (app.meetmouse.com; `?checkout=done` makes it wait for the webhook), the
+/// Macs get a "go back to the app" page and poll /api/me.
+function returnURLs(env, url, returnTo) {
+  if (returnTo === "web") {
+    const app = webAppBase(env, url);
+    return { success: `${app}/?checkout=done`, cancel: `${app}/`, portal: `${app}/` };
+  }
+  const base = baseURL(env, url);
+  return { success: `${base}/billing/done`, cancel: `${base}/billing/canceled`, portal: `${base}/billing/done` };
+}
+
 async function checkout(request, env, url, reply) {
   const account = await authenticate(request, env, url);
   if (!account) return reply.error("Sign in required.", 401);
@@ -265,6 +278,7 @@ async function checkout(request, env, url, reply) {
   const price = plan === "annual" ? env.STRIPE_PRICE_ANNUAL : plan === "monthly" ? env.STRIPE_PRICE_MONTHLY : null;
   if (plan !== "monthly" && plan !== "annual") return reply.error("Plan must be monthly or annual.", 400);
   if (!price) return reply.error("Billing isn't set up yet.", 503);
+  const back = returnURLs(env, url, body.returnTo);
 
   const existing = await env.DB.prepare(
     "SELECT stripe_customer_id, stripe_subscription_id, status, current_period_end, past_due_since FROM subscriptions WHERE account_id = ?1",
@@ -275,7 +289,7 @@ async function checkout(request, env, url, reply) {
       || entitlement(existing, now(), env).entitled) {
     if (!existing?.stripe_customer_id) return reply.error("You already have Sync.", 409);
     const portalSession = await stripe(env, "POST", "/billing_portal/sessions", {
-      customer: existing.stripe_customer_id, return_url: `${baseURL(env, url)}/billing/done`,
+      customer: existing.stripe_customer_id, return_url: back.portal,
     });
     return reply.json({ url: portalSession.url, portal: true, error: "You already have Sync. Manage it here." }, 409);
   }
@@ -285,7 +299,6 @@ async function checkout(request, env, url, reply) {
   }
   if (founder && !env.STRIPE_FOUNDER_PROMO_ID) return reply.error("The founders' price isn't set up yet.", 503);
 
-  const base = baseURL(env, url);
   const params = {
     mode: "subscription",
     "line_items[0][price]": price,
@@ -294,9 +307,8 @@ async function checkout(request, env, url, reply) {
     client_reference_id: account.accountID,
     "metadata[account_id]": account.accountID,
     "subscription_data[metadata][account_id]": account.accountID,
-    // The web app comes back to itself; the Macs poll /api/me instead.
-    success_url: body.returnTo === "web" ? `${base}/app` : `${base}/billing/done`,
-    cancel_url: body.returnTo === "web" ? `${base}/app` : `${base}/billing/canceled`,
+    success_url: back.success,
+    cancel_url: back.cancel,
   };
   // One free trial per account: someone who already had a subscription pays from day one.
   if (!existing?.stripe_subscription_id) params["subscription_data[trial_period_days]"] = String(TRIAL_DAYS);
@@ -321,9 +333,11 @@ async function portal(request, env, url, reply) {
   const row = await env.DB.prepare("SELECT stripe_customer_id FROM subscriptions WHERE account_id = ?1")
     .bind(account.accountID).first();
   if (!row?.stripe_customer_id) return reply.error("No billing account yet. Start Sync first.", 404);
+  const { body, failure } = await readJSON(request, reply, { allowEmpty: true });
+  if (failure) return failure;
   const session = await stripe(env, "POST", "/billing_portal/sessions", {
     customer: row.stripe_customer_id,
-    return_url: `${baseURL(env, url)}/billing/done`,
+    return_url: returnURLs(env, url, body.returnTo).portal,
   });
   return reply.json({ url: session.url });
 }

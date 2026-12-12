@@ -12,10 +12,12 @@
 //   GET    /api/sync/key                → {envelope}
 //   PUT    /api/sync/key {envelope}     → create once (409 if one exists)
 //   DELETE /api/sync/key                → start over: envelope and every item
+//   POST   /api/sync/pairings {wrapped} → {id, expires_at}: one-time pairing
+//   GET    /api/sync/pairings/<id>      → {wrapped}, once, same account, 10 min
 //
 // Access: writes need an entitled account; reads (and deletes) stay open
 // for READ_AFTER_LAPSE_DAYS after Sync lapses so people can export.
-import { authenticate, readJSON } from "./accounts.js";
+import { authenticate, randomToken, readJSON } from "./accounts.js";
 import { syncAccess } from "./entitlement.js";
 
 export const SYNC_APPS = new Set(["meetmouse", "rhino"]);
@@ -27,12 +29,19 @@ export const MAX_LIVE_ITEMS = 50_000;
 export const CHANGES_PAGE_SIZE = 500;
 const MAX_ENVELOPE_CHARS = 4096;
 const ID = "[A-Za-z0-9_-]{22}";
+// Pairing: nonce(12) ‖ AES-GCM(items key, 32) ‖ tag(16) = 60 bytes.
+export const PAIRING_TTL_SECONDS = 10 * 60;
+export const MAX_LIVE_PAIRINGS = 10;
+const WRAPPED_PAIRING = /^[A-Za-z0-9_-]{80}$/;
 
 const now = () => Math.floor(Date.now() / 1000);
 
 export function syncRoute(pathname) {
   if (pathname === "/api/sync/changes") return { action: "changes" };
   if (pathname === "/api/sync/key") return { action: "key" };
+  if (pathname === "/api/sync/pairings") return { action: "pairings" };
+  const pairing = pathname.match(new RegExp(`^/api/sync/pairings/(${ID})$`));
+  if (pairing) return { action: "pairing", pairingID: pairing[1] };
   const match = pathname.match(new RegExp(`^/api/sync/items/([a-z]+)/(${ID})$`));
   if (match && SYNC_APPS.has(match[1])) return { action: "item", app: match[1], itemID: match[2] };
   return null;
@@ -51,7 +60,7 @@ const changed = result => Number(result?.meta?.changes ?? result?.changes ?? 0);
 
 async function access(env, accountID) {
   const subscription = await env.DB.prepare(
-    `SELECT status, current_period_end, past_due_since, updated_at
+    `SELECT status, current_period_end, past_due_since, lapsed_at
      FROM subscriptions WHERE account_id = ?1`,
   ).bind(accountID).first();
   return syncAccess(subscription, now(), env);
@@ -249,6 +258,59 @@ async function deleteKey(env, account, reply) {
   return reply.empty();
 }
 
+// ---- One-time pairing (Mac → browser) ----------------------------------------
+//
+// The pairing link used to carry the items key itself in its fragment, where
+// it stayed in browser history (and history sync) for good. Now the Mac seals
+// the items key under a random one-time secret, parks the sealed bytes here,
+// and the link carries only the pairing id and that secret. The bytes are
+// handed out once, to the same account, within 10 minutes; after that the
+// secret in anyone's history opens nothing.
+
+async function createPairing(request, env, account, reply) {
+  const { read } = await access(env, account.accountID);
+  if (!read) return reply.error("Sync isn't active on this account.", 402);
+  const { body, failure } = await readJSON(request, reply);
+  if (failure) return failure;
+  if (typeof body.wrapped !== "string" || !WRAPPED_PAIRING.test(body.wrapped)) {
+    return reply.error("Invalid pairing.", 400);
+  }
+  const time = now();
+  await env.DB.prepare("DELETE FROM sync_pairings WHERE account_id = ?1 AND expires_at <= ?2")
+    .bind(account.accountID, time).run();
+  const live = await env.DB.prepare("SELECT count(*) AS total FROM sync_pairings WHERE account_id = ?1")
+    .bind(account.accountID).first();
+  if (Number(live?.total ?? 0) >= MAX_LIVE_PAIRINGS) {
+    return reply.error("Too many open pairing links. Wait a few minutes and try again.", 429);
+  }
+  const id = randomToken(16);
+  const expiresAt = time + PAIRING_TTL_SECONDS;
+  await env.DB.prepare(
+    "INSERT INTO sync_pairings (id, account_id, wrapped, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+  ).bind(id, account.accountID, body.wrapped, time, expiresAt).run();
+  return reply.json({ id, expires_at: expiresAt }, 201);
+}
+
+async function takePairing(env, account, route, reply) {
+  const { read } = await access(env, account.accountID);
+  if (!read) return reply.error("Sync isn't active on this account.", 402);
+  const row = await env.DB.prepare(
+    "SELECT wrapped, expires_at FROM sync_pairings WHERE id = ?1 AND account_id = ?2",
+  ).bind(route.pairingID, account.accountID).first();
+  const gone = () => reply.error("That link or QR code expired or was already used. Make a new one on your Mac.", 410);
+  if (!row) return gone();
+  // Single use: whoever deletes the row gets the bytes.
+  const taken = await env.DB.prepare("DELETE FROM sync_pairings WHERE id = ?1 AND account_id = ?2")
+    .bind(route.pairingID, account.accountID).run();
+  if (changed(taken) !== 1 || Number(row.expires_at) <= now()) return gone();
+  return reply.json({ wrapped: row.wrapped });
+}
+
+/// Daily: drop pairings nobody used.
+export async function sweepExpiredPairings(env, time) {
+  await env.DB.prepare("DELETE FROM sync_pairings WHERE expires_at <= ?1").bind(time).run();
+}
+
 /// Returns a Response for a sync route, or null.
 export async function handleSync(request, env, url, reply) {
   const route = syncRoute(url.pathname);
@@ -268,5 +330,7 @@ export async function handleSync(request, env, url, reply) {
     if (method === "PUT") return putKey(request, env, account, reply);
     if (method === "DELETE") return deleteKey(env, account, reply);
   }
+  if (route.action === "pairings" && method === "POST") return createPairing(request, env, account, reply);
+  if (route.action === "pairing" && method === "GET") return takePairing(env, account, route, reply);
   return reply.error("Method not allowed.", 405);
 }

@@ -53,6 +53,8 @@ namespace_id = "684231508"
 # Live Stripe keys also need STRIPE_LIVE = "true".
 [vars]
 PUBLIC_BASE_URL = "https://meetmouse.com"
+# The Sync web app's own origin (session cookie and items key live only there).
+APP_BASE_URL = "https://app.meetmouse.com"
 EMAIL_PROVIDER = "sendfox"
 EMAIL_FROM = "MeetMouse <signin@meetmouse.com>"
 SYNC_GRACE_DAYS = "3"
@@ -116,7 +118,15 @@ zone_name = "meetmouse.com"
 pattern = "meetmouse.com/api/sync/*"
 zone_name = "meetmouse.com"
 
-# Sync web app (PR 3): the page and its assets.
+# Sync web app (PR 3) on its own origin, app.meetmouse.com: the page, its
+# assets and the account/sync API (index.js answers 404 for anything else
+# there). A Custom Domain: on deploy Cloudflare creates the DNS record and
+# certificate itself, so app.meetmouse.com must not already have a DNS record.
+[[routes]]
+pattern = "app.meetmouse.com"
+custom_domain = true
+
+# Old address: meetmouse.com/app redirects to app.meetmouse.com.
 [[routes]]
 pattern = "meetmouse.com/app"
 zone_name = "meetmouse.com"

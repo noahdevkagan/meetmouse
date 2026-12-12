@@ -21,6 +21,10 @@ const RECOVERY_TEXT = "CHJP-CSV8-D5N6-PV3D-DSQQ-0WBJ-EDT7-AXKQ";
 const ITEMS_KEY = "7aH-bMMP_JwPySR1KUpMoMtE2rNNGxQpdZUtXd8h4zE";
 const ITEM_ID = "5Xvq7xibLB8LR49xYwt24A";
 const BLOB = "AaChoqOkpaanqKmqqw4WOW6HbKpOHjUv7qF8xUlZdnZu6NktcvHWkZyubQvc";
+// SyncCrypto.sealPairing(items key, secret 0x40...0x5f, nonce 0xa0...0xab).
+const PAIR_SECRET = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8";
+const PAIR_WRAPPED = "oKGio6SlpqeoqaqrtI9N3DNo2gUqMVLu_3-QptCQGG0z6s2GXIqzV0uYTyN2Hz3fSeQwweNpzWQTtrOn";
+const APP_ORIGIN = "https://app.meetmouse.com";
 
 test("recovery key text parses like the Mac's", () => {
   const expected = new Uint8Array(20).map((_, i) => 100 + i);
@@ -52,13 +56,23 @@ test("a wrong recovery key is refused as such", async () => {
   await assert.rejects(core.itemsKeyFromRecovery(wrong, ENVELOPE), core.WrongRecoveryKey);
 });
 
-test("pairing link carries the items key in the fragment", async () => {
-  const raw = core.pairingKeyFromHash(`#pair=${ITEMS_KEY}`);
-  assert.equal(core.bytesToBase64URL(raw), ITEMS_KEY);
-  const key = await core.importItemsKey(raw);
+test("pairing link carries only a pairing id and a one-time secret (shared vector)", async () => {
+  const id = "AAAAAAAAAAAAAAAAAAAAAA";
+  const pair = core.pairingFromHash(`#pair=${id}.${PAIR_SECRET}`);
+  assert.equal(pair.id, id);
+  assert.equal(core.bytesToBase64URL(pair.secret), PAIR_SECRET);
+  const key = await core.itemsKeyFromPairing(PAIR_WRAPPED, pair.secret, { extractable: true });
+  assert.equal(core.bytesToBase64URL(new Uint8Array(await crypto.subtle.exportKey("raw", key))), ITEMS_KEY);
   assert.equal(await core.openItem(core.base64URLToBytes(BLOB), key, "meetmouse", ITEM_ID), '{"hello":"sync"}');
-  assert.equal(core.pairingKeyFromHash("#pair=short"), null);
-  assert.equal(core.pairingKeyFromHash(`#m/${ITEM_ID}`), null);
+  // The browser's copy is non-extractable; the wrong secret opens nothing.
+  assert.equal((await core.itemsKeyFromPairing(PAIR_WRAPPED, pair.secret)).extractable, false);
+  const wrong = pair.secret.slice();
+  wrong[0] ^= 1;
+  await assert.rejects(core.itemsKeyFromPairing(PAIR_WRAPPED, wrong));
+  // The old format (the items key itself in the fragment) is not accepted.
+  assert.equal(core.pairingFromHash(`#pair=${ITEMS_KEY}`), null);
+  assert.equal(core.pairingFromHash("#pair=short"), null);
+  assert.equal(core.pairingFromHash(`#m/${ITEM_ID}`), null);
 });
 
 test("envelope fingerprint matches SyncCrypto.envelopeFingerprint", async () => {
@@ -112,54 +126,127 @@ function fixture(t) {
   const { db, env } = makeEnv();
   Object.assign(env, { EMAIL_PROVIDER: "test", PUBLIC_BASE_URL: "https://meetmouse.com" });
   t.after(() => db.close());
-  const req = (path, { method = "GET", body, headers = {} } = {}) =>
-    worker.fetch(new Request(`https://meetmouse.com${path}`, {
+  const req = (path, { method = "GET", body, headers = {}, host = "https://meetmouse.com" } = {}) =>
+    worker.fetch(new Request(`${host}${path}`, {
       method,
       headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...headers },
       body: body ? JSON.stringify(body) : undefined,
+      redirect: "manual",
     }), env);
-  return { db, env, req };
+  const signIn = async email => {
+    await req("/api/auth/start", { method: "POST", body: { email, app: "meetmouse" } });
+    const code = env.SENT_EMAILS.at(-1).subject.match(/^(\d{6})/)[1];
+    const { session } = await (await req("/api/auth/verify", { method: "POST", body: { email, code } })).json();
+    const { id } = db.prepare("SELECT id FROM accounts WHERE email = ?").get(email);
+    return { session, id, auth: { Authorization: `Bearer ${session}` } };
+  };
+  const subscribe = (id, status = "active") => db.prepare(
+    `INSERT INTO subscriptions (account_id, stripe_subscription_id, status, current_period_end, updated_at)
+     VALUES (?, ?, ?, ?, ?)`).run(id, `sub_${id.slice(0, 8)}`, status, now() + 20 * DAY, now());
+  return { db, env, req, signIn, subscribe };
 }
 
-test("the page and its assets are served with a strict CSP", async t => {
+test("the app lives on its own origin with a strict CSP; meetmouse.com/app redirects there", async t => {
   const { req } = fixture(t);
-  for (const path of ["/app", "/app/"]) {
-    const page = await req(path);
-    assert.equal(page.status, 200);
-    const csp = page.headers.get("content-security-policy");
-    assert.match(csp, /script-src 'self'/);
-    assert.match(csp, /connect-src 'self'/);
-    assert.doesNotMatch(csp, /unsafe/);
-    assert.match(await page.text(), /\/app\/assets\/app-v1\.js/);
-  }
-  for (const [path, type] of [["/app/assets/app-v1.js", "text/javascript"], ["/app/assets/core-v1.js", "text/javascript"],
-    ["/app/assets/app-v1.css", "text/css"]]) {
-    const asset = await req(path);
+  const page = await req("/", { host: APP_ORIGIN });
+  assert.equal(page.status, 200);
+  const csp = page.headers.get("content-security-policy");
+  assert.match(csp, /script-src 'self'/);
+  assert.match(csp, /connect-src 'self'/);
+  assert.doesNotMatch(csp, /unsafe/);
+  assert.match(await page.text(), /"\/assets\/app-v1\.js"/);
+  for (const [path, type] of [["/assets/app-v1.js", "text/javascript"], ["/assets/core-v1.js", "text/javascript"],
+    ["/assets/app-v1.css", "text/css"]]) {
+    const asset = await req(path, { host: APP_ORIGIN });
     assert.equal(asset.status, 200, path);
     assert.match(asset.headers.get("content-type"), new RegExp(type));
   }
-  assert.equal((await req("/app/other")).status, 404);
+  // Nothing else runs on the app's origin: no share pages, no viewer script.
+  for (const path of ["/p/AAAAAAAAAAAAAAAAAAAAAA", "/t/AAAAAAAAAAAAAAAAAAAAAA", "/p/assets/viewer-v4.js", "/get", "/app"]) {
+    assert.equal((await req(path, { host: APP_ORIGIN })).status, 404, path);
+  }
+  // The account and sync API answer there.
+  assert.equal((await req("/api/me", { host: APP_ORIGIN })).status, 401);
+  // The old address redirects (the browser keeps the #fragment).
+  for (const path of ["/app", "/app/", "/app/assets/app-v1.js"]) {
+    const moved = await req(path);
+    assert.equal(moved.status, 301, path);
+    assert.equal(moved.headers.get("location"), `${APP_ORIGIN}/`);
+  }
+  // And the app page is not served on meetmouse.com.
+  assert.notEqual((await req("/assets/app-v1.js")).status, 200);
 });
 
 test("web sign-in by code sets an HttpOnly cookie, only from our own origin", async t => {
   const { env, req } = fixture(t);
-  await req("/api/auth/start", { method: "POST", body: { email: "pat@example.com", app: "web" } });
+  await req("/api/auth/start", { method: "POST", body: { email: "pat@example.com", app: "web" }, host: APP_ORIGIN });
   const mail = env.SENT_EMAILS.at(-1);
   assert.match(mail.text, /Type it on the page, or open this link in the browser/);
   const code = mail.subject.match(/^(\d{6})/)[1];
   const body = { email: "pat@example.com", code, cookie: true, device: { app: "web", name: "Web browser" } };
 
-  const forged = await req("/api/auth/verify", { method: "POST", body, headers: { Origin: "https://evil.example" } });
+  const forged = await req("/api/auth/verify", { method: "POST", body, headers: { Origin: "https://evil.example" }, host: APP_ORIGIN });
   assert.equal(forged.status, 403);
+  // Not on meetmouse.com either: the cookie belongs to the app's origin only.
+  const shareOrigin = await req("/api/auth/verify", { method: "POST", body, headers: { Origin: "https://meetmouse.com" } });
+  assert.equal(shareOrigin.status, 403);
 
-  const reply = await req("/api/auth/verify", { method: "POST", body, headers: { Origin: "https://meetmouse.com" } });
+  const reply = await req("/api/auth/verify", { method: "POST", body, headers: { Origin: APP_ORIGIN }, host: APP_ORIGIN });
   assert.equal(reply.status, 200);
   const json = await reply.json();
   assert.equal(json.session, undefined, "no token in the body for the browser");
   const cookie = reply.headers.get("set-cookie");
   assert.match(cookie, /^mm_session=[A-Za-z0-9_-]{43}; Path=\/; HttpOnly; Secure; SameSite=Lax/);
-  const me = await req("/api/me", { headers: { Cookie: cookie.split(";")[0] } });
+  assert.doesNotMatch(cookie, /Domain=/i);
+  const me = await req("/api/me", { headers: { Cookie: cookie.split(";")[0] }, host: APP_ORIGIN });
   assert.equal((await me.json()).email, "pat@example.com");
+});
+
+test("one-time pairing: same account, once, within 10 minutes", async t => {
+  const { db, req, signIn, subscribe } = fixture(t);
+  const pat = await signIn("pat@example.com");
+  const sam = await signIn("sam@example.com");
+  const create = (who, wrapped = PAIR_WRAPPED) =>
+    req("/api/sync/pairings", { method: "POST", body: { wrapped }, headers: who.auth });
+  // Needs Sync.
+  assert.equal((await create(pat)).status, 402);
+  subscribe(pat.id);
+  subscribe(sam.id);
+  assert.equal((await create(pat, "too-short")).status, 400);
+  assert.equal((await create(pat, ITEMS_KEY)).status, 400, "a bare items key is not a sealed pairing");
+  const made = await create(pat);
+  assert.equal(made.status, 201);
+  const { id, expires_at: expiresAt } = await made.json();
+  assert.match(id, /^[A-Za-z0-9_-]{22}$/);
+  assert.ok(Math.abs(expiresAt - (now() + 600)) <= 2);
+  // Another account can't take it (and doesn't use it up).
+  assert.equal((await req(`/api/sync/pairings/${id}`, { headers: sam.auth })).status, 410);
+  assert.equal((await req(`/api/sync/pairings/${id}`)).status, 401);
+  const taken = await req(`/api/sync/pairings/${id}`, { headers: pat.auth });
+  assert.equal(taken.status, 200);
+  assert.deepEqual(await taken.json(), { wrapped: PAIR_WRAPPED });
+  // Single use.
+  assert.equal((await req(`/api/sync/pairings/${id}`, { headers: pat.auth })).status, 410);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sync_pairings").get().n, 0);
+  // Expired: refused and gone.
+  const late = await (await create(pat)).json();
+  db.prepare("UPDATE sync_pairings SET expires_at = ? WHERE id = ?").run(now() - 1, late.id);
+  assert.equal((await req(`/api/sync/pairings/${late.id}`, { headers: pat.auth })).status, 410);
+  // At most 10 open at once per account.
+  for (let index = 0; index < 10; index += 1) assert.equal((await create(pat)).status, 201);
+  assert.equal((await create(pat)).status, 429);
+  assert.equal((await create(sam)).status, 201);
+});
+
+test("/api/me offers a trial only to accounts that never had a subscription", async t => {
+  const { req, signIn, subscribe, db } = fixture(t);
+  const pat = await signIn("pat@example.com");
+  assert.equal((await (await req("/api/me", { headers: pat.auth })).json()).trial_available, true);
+  subscribe(pat.id, "canceled");
+  db.prepare("UPDATE subscriptions SET current_period_end = ? WHERE account_id = ?").run(now() - 90 * DAY, pat.id);
+  const me = await (await req("/api/me", { headers: pat.auth })).json();
+  assert.equal(me.trial_available, false);
+  assert.equal(me.sync.read, false);
 });
 
 test("/api/me says how long a lapsed account can still read", async t => {

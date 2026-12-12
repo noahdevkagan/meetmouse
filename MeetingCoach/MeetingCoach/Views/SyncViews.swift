@@ -368,9 +368,23 @@ final class SyncManager {
 
     private var accountKey: Data? { SyncKeychain.read(SyncKeychain.accountKeyAccount) }
 
-    /// meetmouse.com/app already unlocked (the items key in the fragment).
-    var webPairingURL: URL? {
-        accountKey.flatMap { SyncCrypto.webPairingURL(accountKey: $0, base: service.baseURL) }
+    /// A fresh one-time link to app.meetmouse.com that opens already
+    /// unlocked (see SyncCrypto.sealPairing). nil, with a message, on failure.
+    func makeWebPairingURL() async -> URL? {
+        guard let token, let accountKey else {
+            show("Sign in to Sync on this Mac first.", error: true)
+            return nil
+        }
+        let secret = SyncCrypto.randomBytes(count: 32)
+        do {
+            let wrapped = try SyncCrypto.sealPairing(accountKey: accountKey, secret: secret)
+            let id = try await service.createPairing(wrapped: wrapped, token: token)
+            return SyncCrypto.webPairingURL(webApp: SyncCrypto.webAppBase(apiBase: service.baseURL),
+                                            pairingID: id, secret: secret)
+        } catch {
+            show(Self.describe(error), error: true)
+            return nil
+        }
     }
 
     private func startLoop() {
@@ -715,6 +729,7 @@ struct SyncSettingsSection: View {
     @State private var confirmingStartOver = false
     @State private var confirmingOff = false
     @State private var showingQR = false
+    @State private var qrURL: URL?
 
     var body: some View {
         switch sync.stage {
@@ -806,14 +821,27 @@ struct SyncSettingsSection: View {
                 }
                 HStack {
                     Button("Open on the web") {
-                        if let url = sync.webPairingURL { NSWorkspace.shared.open(url) }
+                        Task {
+                            if let url = await sync.makeWebPairingURL() { NSWorkspace.shared.open(url) }
+                        }
                     }
-                    Button(showingQR ? "Hide QR code" : "Show QR code for your phone") { showingQR.toggle() }
+                    Button(showingQR ? "Hide QR code" : "Show QR code for your phone") {
+                        if showingQR {
+                            showingQR = false
+                            qrURL = nil
+                        } else {
+                            Task {
+                                // Each QR is a new one-time link.
+                                qrURL = await sync.makeWebPairingURL()
+                                showingQR = qrURL != nil
+                            }
+                        }
+                    }
                 }
-                if showingQR, let url = sync.webPairingURL {
+                if showingQR, let url = qrURL {
                     PairingQRCode(text: url.absoluteString)
                         .frame(maxWidth: .infinity)
-                    Text("Scan with your phone's camera to read your meetings there. The code unlocks your synced meetings, so show it only to your own phone. It hides after a minute.")
+                    Text("Scan with your phone's camera to read your meetings there. The code works once, for 10 minutes, and only on a phone signed in to this account. It hides after a minute.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 statusLine
@@ -823,7 +851,10 @@ struct SyncSettingsSection: View {
             .task(id: showingQR) {
                 guard showingQR else { return }
                 try? await Task.sleep(for: .seconds(60))
-                if !Task.isCancelled { showingQR = false }
+                if !Task.isCancelled {
+                    showingQR = false
+                    qrURL = nil
+                }
             }
         }
     }

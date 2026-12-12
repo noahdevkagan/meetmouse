@@ -1,13 +1,16 @@
-// Browser check of the Sync web app (/app) in a real Chromium: sign in by
-// email code → unlock with the recovery key → meeting list → search → open a
-// meeting; then a fresh tab opened from a Mac pairing link (#pair=…).
+// Browser check of the Sync web app (app.meetmouse.com; here localhost) in a
+// real Chromium: sign in by email code → unlock with the recovery key →
+// meeting list → search → open a meeting; a row opened mid-load; Lock
+// mid-load; then a fresh tab opened from a Mac's one-time pairing link
+// (#pair=<id>.<secret>), the same link again, and a second pairing in an
+// already-unlocked tab; and the paywall with and without a trial.
 // The Worker runs behind a local node server (same code as wrangler dev,
 // in-memory D1/R2) seeded with made-up meetings sealed under the shared test
 // vectors. Not part of `npm test` (needs Playwright):
 //   NODE_PATH=~/sloth-main/node_modules node test/e2e-app.mjs
 // Screenshots (1440 and 390 wide) go to web-share/screenshots/ (gitignored).
 import assert from "node:assert/strict";
-import { createCipheriv, createHmac } from "node:crypto";
+import { createCipheriv, createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -33,6 +36,15 @@ function seal(id, text) {
   const cipher = createCipheriv("aes-256-gcm", ITEMS_KEY, nonce);
   cipher.setAAD(Buffer.from(`meetmouse-sync-v1:meetmouse:${id}`));
   return Buffer.concat([Buffer.from([1]), nonce, cipher.update(text), cipher.final(), cipher.getAuthTag()]);
+}
+
+/// Like SyncCrypto.sealPairing: what a Mac parks at POST /api/sync/pairings.
+function sealPairing(itemsKey, secret) {
+  const key = Buffer.from(hkdfSync("sha256", secret, Buffer.alloc(0), "meetmouse-sync-pairing-v1", 32));
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, nonce);
+  cipher.setAAD(Buffer.from("meetmouse-sync-pairing-v1"));
+  return Buffer.concat([nonce, cipher.update(itemsKey), cipher.final(), cipher.getAuthTag()]).toString("base64url");
 }
 
 // Made-up meetings (public repo: no real content or people).
@@ -61,12 +73,26 @@ function markdown([, title, started, duration, topic, other]) {
   ].join("\n");
 }
 
+// A Granola import: its notes are "## Imported Notes", with no Review.
+const IMPORTED = ["2026-11-12T11-00_granola-import.md", [
+  "# MeetMouse Session — 2026-11-12", "**Title:** Imported: roadmap chat", "**Duration:** 18:00", "",
+  "## Imported Notes", "### Roadmap", "- Ship the web app before the holidays", "",
+  "## Action Items", "- [ ] Jordan drafts the launch post", "",
+  "## Transcript", "- [00:02] Jordan: Shall we start with the roadmap?",
+].join("\n"), "2026-11-12T11:00:00Z"];
+
 const worker = await loadWorker();
 const { db, env } = makeEnv();
 Object.assign(env, { EMAIL_PROVIDER: "test" });
+let slowItems = 0;   // ms added to each sealed-item download
+let changeFetches = 0;
 const server = createServer(async (incoming, outgoing) => {
   const chunks = [];
   for await (const chunk of incoming) chunks.push(chunk);
+  if (incoming.url.startsWith("/api/sync/changes") && !incoming.headers.authorization) changeFetches += 1;
+  if (slowItems && incoming.url.startsWith("/api/sync/items/") && incoming.method === "GET") {
+    await new Promise(resolve => setTimeout(resolve, slowItems));
+  }
   const response = await worker.fetch(new Request(`http://${incoming.headers.host}${incoming.url}`, {
     method: incoming.method, headers: incoming.headers,
     body: chunks.length ? Buffer.concat(chunks) : undefined, redirect: "manual",
@@ -98,6 +124,35 @@ for (const meeting of MEETINGS) {
   const put = await api(`/api/sync/items/meetmouse/${id}`, { method: "PUT", token: mac, raw: seal(id, payload) });
   assert.ok(put.status === 201, `seed ${meeting[0]}: ${put.status}`);
 }
+{
+  const id = itemID(IMPORTED[0]);
+  const payload = JSON.stringify({ schemaVersion: 1, kind: "meeting", fileName: IMPORTED[0], markdown: IMPORTED[1], startedAt: IMPORTED[2] });
+  assert.equal((await api(`/api/sync/items/meetmouse/${id}`, { method: "PUT", token: mac, raw: seal(id, payload) })).status, 201);
+}
+/// A fresh one-time pairing link, made the way the Mac makes it.
+async function pairingLink(itemsKey = ITEMS_KEY) {
+  const secret = randomBytes(32);
+  const reply = await api("/api/sync/pairings", { method: "POST", token: mac, body: { wrapped: sealPairing(itemsKey, secret) } });
+  assert.equal(reply.status, 201);
+  const { id } = await reply.json();
+  return `${origin}/#pair=${id}.${secret.toString("base64url")}`;
+}
+async function signInPage(page, email) {
+  await page.goto(`${origin}/`);
+  await page.fill("#emailInput", email);
+  await page.click("#emailForm button[type=submit]");
+  await page.waitForSelector("#codeForm:not([hidden])");
+  await page.fill("#codeInput", lastCode());
+  await page.click("#codeForm button[type=submit]");
+}
+const sealedCount = page => page.evaluate(() => new Promise((resolve, reject) => {
+  const open = indexedDB.open("meetmouse-sync", 1);
+  open.onerror = () => reject(open.error);
+  open.onsuccess = () => {
+    const request = open.result.transaction("sealed").objectStore("sealed").count();
+    request.onsuccess = () => { resolve(request.result); open.result.close(); };
+  };
+}));
 
 const browser = await chromium.launch();
 const errors = [];
@@ -106,13 +161,12 @@ try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
   watch(page);
-  await page.goto(`${origin}/app`);
-  await page.fill("#emailInput", EMAIL);
-  await page.click("#emailForm button[type=submit]");
-  await page.waitForSelector("#codeForm:not([hidden])");
-  await page.fill("#codeInput", lastCode());
-  await page.click("#codeForm button[type=submit]");
+  // The old address redirects to the app (here, on one origin, to "/").
+  const moved = await fetch(`${origin}/app`, { redirect: "manual" });
+  assert.equal(moved.status, 301);
+  await signInPage(page, EMAIL);
   await page.waitForSelector("#unlock:not([hidden])");
+  assert.equal(await page.isVisible("#recoveryForm"), true);
   const cookies = await context.cookies();
   assert.ok(cookies.some(cookie => cookie.name === "mm_session" && cookie.httpOnly), "HttpOnly session cookie");
 
@@ -120,24 +174,44 @@ try {
   await page.click("#recoveryForm button[type=submit]");
   await page.waitForFunction(() => document.querySelector("#unlockStatus").textContent.length > 0);
   assert.match(await page.textContent("#unlockStatus"), /recovery key/i);
+  // Open a meeting while the first load is still running: one load, no reset.
+  slowItems = 250;
+  changeFetches = 0;
   await page.fill("#recoveryInput", RECOVERY_TEXT.toLowerCase());
   await page.click("#recoveryForm button[type=submit]");
-  await page.waitForSelector("#meetings li:nth-child(3)");
+  await page.waitForFunction(() => document.querySelector("#listStatus").textContent.includes("Decrypting"));
+  const onboardingID = itemID(MEETINGS[1][0]);
+  await page.evaluate(id => { location.hash = `#m/${id}`; }, onboardingID);
+  await page.waitForSelector("#meeting:not([hidden])");
+  assert.equal(await page.textContent("#meetingTitle"), "Onboarding review with Sam");
+  assert.equal(new URL(page.url()).hash, `#m/${onboardingID}`);
+  assert.equal(changeFetches, 1, "one load, not two");
+  slowItems = 0;
+  await page.click("#backLink");
+  await page.waitForSelector("#meetings li:nth-child(4)");
   const titles = await page.$$eval("#meetings .meeting-title", nodes => nodes.map(node => node.textContent));
-  assert.deepEqual(titles, ["Design critique: settings", "Onboarding review with Sam", "Weekly product sync"]);
-  assert.match(await page.textContent("#meetings li:first-child .meeting-meta"), /1 h 3 min/);
+  assert.deepEqual(titles, ["Imported: roadmap chat", "Design critique: settings", "Onboarding review with Sam", "Weekly product sync"]);
+  assert.match(await page.textContent("#meetings li:nth-child(2) .meeting-meta"), /1 h 3 min/);
   await page.screenshot({ path: `${shots}list-1440.png`, fullPage: true });
 
   await page.fill("#searchInput", "welcome timing");
   await page.waitForFunction(() => document.querySelectorAll("#meetings li").length === 1);
   await page.fill("#searchInput", "");
-  await page.waitForFunction(() => document.querySelectorAll("#meetings li").length === 3);
+  await page.waitForFunction(() => document.querySelectorAll("#meetings li").length === 4);
 
-  await page.click("#meetings li:nth-child(2) a");
+  // The Granola import shows its notes, and unknown sections by name.
+  await page.click("#meetings li:nth-child(1) a");
+  await page.waitForSelector("#meeting:not([hidden])");
+  const imported = await page.$$eval("#meetingSections h2", nodes => nodes.map(node => node.textContent));
+  assert.deepEqual(imported, ["Imported notes", "Transcript", "Action Items"]);
+  assert.doesNotMatch(await page.textContent("#meetingSections"), /No AI notes/);
+  assert.match(await page.textContent("#meetingSections"), /Ship the web app before the holidays/);
+  await page.click("#backLink");
+  await page.click("#meetings li:nth-child(3) a");
   await page.waitForSelector("#meeting:not([hidden])");
   assert.equal(await page.textContent("#meetingTitle"), "Onboarding review with Sam");
   const sections = await page.$$eval("#meetingSections h2", nodes => nodes.map(node => node.textContent));
-  assert.deepEqual(sections.slice(0, 2), ["Notes", "Transcript"]);
+  assert.deepEqual(sections, ["Notes", "Transcript", "Before the call", "Planned questions"], "Nudges stay hidden");
   assert.match(await page.textContent("#meetingSections"), /Sam sends the revised draft by Friday/);
   await page.screenshot({ path: `${shots}meeting-1440.png`, fullPage: true });
   const download = page.waitForEvent("download");
@@ -152,23 +226,35 @@ try {
   await page.waitForSelector("#list:not([hidden])");
   await page.click("#lockButton");
   await page.waitForSelector("#unlock:not([hidden])");
+  assert.equal(await page.isVisible("#lockButton"), false);
+  assert.equal(await page.isVisible("#recoveryForm"), true);
+  assert.equal(await sealedCount(page), 0);
+
+  // Lock in the middle of a load: nothing from it is shown or written back.
+  slowItems = 400;
+  await page.fill("#recoveryInput", RECOVERY_TEXT);
+  await page.click("#recoveryForm button[type=submit]");
+  await page.waitForFunction(() => document.querySelector("#listStatus").textContent.includes("Decrypting"));
+  await page.click("#lockButton");
+  await page.waitForSelector("#unlock:not([hidden])");
+  await page.waitForTimeout(1200);
+  slowItems = 0;
+  assert.equal(await page.isVisible("#unlock"), true, "still locked");
+  assert.equal(await page.isVisible("#list"), false);
+  assert.equal(await sealedCount(page), 0, "no sealed items written after Lock");
   await context.close();
 
   // Phone: a fresh browser, signed in, opened from the Mac's QR (#pair=…).
   const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
   const mobile = await phone.newPage();
   watch(mobile);
-  await mobile.goto(`${origin}/app`);
-  await mobile.fill("#emailInput", EMAIL);
-  await mobile.click("#emailForm button[type=submit]");
-  await mobile.waitForSelector("#codeForm:not([hidden])");
-  await mobile.fill("#codeInput", lastCode());
-  await mobile.click("#codeForm button[type=submit]");
+  await signInPage(mobile, EMAIL);
   await mobile.waitForSelector("#unlock:not([hidden])");
   await mobile.screenshot({ path: `${shots}unlock-390.png`, fullPage: true });
-  await mobile.goto(`${origin}/app#pair=${ITEMS_KEY.toString("base64url")}`);
-  await mobile.waitForSelector("#meetings li:nth-child(3)");
-  assert.equal(new URL(mobile.url()).hash, "", "the key leaves the address bar");
+  const link = await pairingLink();
+  await mobile.goto(link);
+  await mobile.waitForSelector("#meetings li:nth-child(4)");
+  assert.equal(new URL(mobile.url()).hash, "", "the secret leaves the address bar");
   const overflow = await mobile.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   assert.ok(overflow <= 0, `no sideways scroll at 390 (${overflow}px)`);
   await mobile.screenshot({ path: `${shots}list-390.png`, fullPage: true });
@@ -176,12 +262,49 @@ try {
   await mobile.waitForSelector("#meeting:not([hidden])");
   assert.ok(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   await mobile.screenshot({ path: `${shots}meeting-390.png`, fullPage: true });
+
+  // A pairing link for a different key, opened in this already-unlocked tab:
+  // the old key is dropped and the new one is checked (and refused).
+  await mobile.evaluate(href => { location.hash = new URL(href).hash; }, await pairingLink(randomBytes(32)));
+  await mobile.waitForSelector("#unlock:not([hidden])");
+  assert.match(await mobile.textContent("#unlockStatus"), /different account or an old key/);
+  assert.equal(await mobile.isVisible("#lockButton"), false);
+
+  // The first link again (browser history): used up, opens nothing.
+  await mobile.goto(link);
+  await mobile.waitForSelector("#unlock:not([hidden])");
+  assert.match(await mobile.textContent("#unlockStatus"), /expired or was already used/);
+  assert.equal(await mobile.isVisible("#recoveryForm"), true);
   await phone.close();
+
+  // Paywall: a new account gets the trial; one that had Sync before doesn't.
+  const fresh = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const freshPage = await fresh.newPage();
+  watch(freshPage);
+  await signInPage(freshPage, "sam@example.com");
+  await freshPage.waitForSelector("#paywall:not([hidden])");
+  assert.equal(await freshPage.textContent("#checkoutMonthly"), "Start free trial");
+  assert.match(await freshPage.textContent("#paywallPrice"), /14-day free trial/);
+  await freshPage.screenshot({ path: `${shots}paywall-1440.png`, fullPage: true });
+  await fresh.close();
+  await api("/api/auth/start", { method: "POST", body: { email: "lee@example.com", app: "meetmouse" } });
+  await api("/api/auth/verify", { method: "POST", body: { email: "lee@example.com", code: lastCode() } });
+  const lee = db.prepare("SELECT id FROM accounts WHERE email = ?").get("lee@example.com").id;
+  db.prepare(`INSERT INTO subscriptions (account_id, stripe_subscription_id, status, current_period_end, updated_at)
+    VALUES (?, 'sub_old', 'canceled', ?, ?)`).run(lee, 1_700_000_000, 1_700_000_000);
+  const returning = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const returningPage = await returning.newPage();
+  watch(returningPage);
+  await signInPage(returningPage, "lee@example.com");
+  await returningPage.waitForSelector("#paywall:not([hidden])");
+  assert.equal(await returningPage.textContent("#checkoutMonthly"), "Start Sync");
+  assert.doesNotMatch(await returningPage.textContent("#paywall"), /trial/i);
+  await returning.close();
 } finally {
   await browser.close();
   server.close();
   db.close();
 }
-const real = errors.filter(text => !/Failed to load resource: the server responded with a status of (401|404)/.test(text));
+const real = errors.filter(text => !/Failed to load resource: the server responded with a status of (401|404|410)/.test(text));
 assert.deepEqual(real, [], "console errors");
 console.log(`Web app e2e passed. Screenshots in ${shots}`);

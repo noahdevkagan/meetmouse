@@ -1,13 +1,16 @@
-// Mouse+Rhino Sync web app (meetmouse.com/app). Plain module, no third-party
-// code. Everything the server returns is sealed; it is opened here with the
+// Mouse+Rhino Sync web app (app.meetmouse.com, its own origin so nothing on
+// meetmouse.com's share pages can reach its cookie or key). Plain module, no
+// third-party code. Everything the server returns is sealed; it is opened here with the
 // items key, which lives only in this browser's IndexedDB as a
 // non-extractable CryptoKey. Read-only in v1.
 import {
-  WrongRecoveryKey, envelopeFingerprint, formatDuration, importItemsKey, itemsKeyFromRecovery,
-  markdownBlocks, matches, meetingFromPayload, openItem, pairingKeyFromHash, parseRecoveryKey, parseTranscript,
-} from "/app/assets/core-v1.js";
+  WrongRecoveryKey, envelopeFingerprint, formatDuration, itemsKeyFromPairing, itemsKeyFromRecovery,
+  markdownBlocks, matches, meetingFromPayload, openItem, pairingFromHash, parseRecoveryKey, parseTranscript,
+} from "/assets/core-v1.js";
 
 const APP = "meetmouse";
+const HOME = "/";
+const OFFLINE = "Couldn't reach MeetMouse. Try again.";
 const $ = selector => document.querySelector(selector);
 const views = ["#loading", "#signIn", "#paywall", "#unlock", "#list", "#meeting"];
 
@@ -18,6 +21,13 @@ const state = {
   meetings: new Map(),
   loaded: false,
   email: "",
+  envelope: null,
+  // Bumped whenever the key goes away (Lock, sign out, a new pairing):
+  // anything still in flight from before checks it after every await and
+  // drops its results instead of showing them.
+  generation: 0,
+  loading: null,      // the one in-flight loadMeetings() promise
+  pendingPair: null,  // {id, secret} from #pair=, redeemed once signed in
 };
 
 function show(view) {
@@ -66,11 +76,21 @@ const getSealed = id => idb("sealed", "readonly", store => store.get(id));
 const putSealed = (id, record) => idb("sealed", "readwrite", store => store.put(record, id));
 const deleteSealed = id => idb("sealed", "readwrite", store => store.delete(id));
 
-async function forgetKey() {
+/// Drops the key and everything opened with it from this page (not storage).
+function clearSession() {
+  state.generation += 1;
+  state.loading = null;
   state.key = null;
   state.fingerprint = null;
+  state.envelope = null;
   state.meetings.clear();
   state.loaded = false;
+  $("#lockButton").hidden = true;
+  $("#meetings").replaceChildren();
+}
+
+async function forgetKey() {
+  clearSession();
   await idb("keys", "readwrite", store => store.clear());
   await idb("sealed", "readwrite", store => store.clear());
 }
@@ -97,39 +117,100 @@ async function errorText(response, fallback) {
 
 // ---- Boot -----------------------------------------------------------------
 
-async function takePairingLink() {
-  const raw = pairingKeyFromHash(location.hash);
-  if (location.hash.startsWith("#pair=")) history.replaceState(null, "", "/app");
-  if (!raw) return;
-  try {
-    const key = await importItemsKey(raw);
-    // Checked against the account's items when the list first loads.
-    await idb("sealed", "readwrite", store => store.clear());
-    await saveKey({ key, email: null, fingerprint: null });
-  } finally {
-    raw.fill(0);
+/// Takes a pairing link's fragment off the address bar at once and keeps it
+/// in memory until the session can redeem it.
+function takePairingFragment() {
+  if (!location.hash.startsWith("#pair=")) return;
+  const pair = pairingFromHash(location.hash);
+  history.replaceState(null, "", HOME);
+  if (pair) state.pendingPair = pair;
+}
+
+/// Checkout's success_url is /?checkout=done; drop it from the address bar.
+function takeCheckoutReturn() {
+  if (!location.search) return false;
+  const done = new URLSearchParams(location.search).get("checkout") === "done";
+  history.replaceState(null, "", HOME + location.hash);
+  return done;
+}
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const canRead = me => (me.sync ? me.sync.read : me.entitled);
+
+/// GET /api/me → {status, me}. Back from Checkout, Stripe's webhook can land
+/// a moment after the browser does, so wait for it briefly.
+async function loadMe(fromCheckout) {
+  for (let attempt = 0; ; attempt += 1) {
+    const response = await api("/api/me");
+    if (!response.ok) return { status: response.status };
+    const me = await response.json();
+    if (canRead(me) || !fromCheckout || attempt >= 10) return { status: 200, me };
+    show("#loading");
+    $("#loadingText").textContent = "Finishing checkout…";
+    await pause(1500);
   }
 }
 
 async function boot() {
-  await takePairingLink();
-  const response = await api("/api/me");
-  if (response.status === 401) return showSignIn();
-  if (!response.ok) {
-    show("#signIn");
-    return setStatus("#signInStatus", "Couldn't reach MeetMouse. Reload to try again.", true);
+  takePairingFragment();
+  const fromCheckout = takeCheckoutReturn();
+  $("#banner").hidden = true;
+  let reply;
+  try {
+    reply = await loadMe(fromCheckout);
+  } catch {
+    reply = { status: 0 };
   }
-  state.me = await response.json();
+  $("#loadingText").textContent = "Loading…";
+  if (reply.status === 401) return showSignIn();
+  if (!reply.me) {
+    showSignIn();
+    return setStatus("#signInStatus", OFFLINE, true);
+  }
+  state.me = reply.me;
   $("#account").hidden = false;
   $("#accountEmail").textContent = state.me.email;
   const access = state.me.sync ?? { read: state.me.entitled, write: state.me.entitled };
-  if (!access.read) return show("#paywall");
+  if (!access.read) return showPaywall();
   if (!state.me.entitled) {
     const until = access.read_until ? new Date(access.read_until * 1000).toLocaleDateString() : null;
     showBanner(`Sync has ended. Your meetings stay readable${until ? ` until ${until}` : " for 30 days"}.`,
       "Restart Sync", () => checkout("monthly", "#bannerText"));
   }
+  if (state.pendingPair) {
+    const problem = await redeemPairing();
+    if (problem) return showUnlock(problem, true);
+  }
   await unlockFromStore();
+}
+
+function bootFailed() {
+  showSignIn();
+  setStatus("#signInStatus", "Something went wrong. Reload to try again.", true);
+}
+
+/// The one-time pairing: fetch the sealed items key (once), open it with the
+/// secret from the fragment, and keep it in place of any older key. Returns
+/// an error message, or null.
+async function redeemPairing() {
+  const pair = state.pendingPair;
+  state.pendingPair = null;
+  try {
+    const response = await api(`/api/sync/pairings/${pair.id}`);
+    if (!response.ok) {
+      return await errorText(response, "That link or QR code didn't work. Make a new one on your Mac, or use your recovery key.");
+    }
+    const { wrapped } = await response.json();
+    const key = await itemsKeyFromPairing(wrapped, pair.secret);
+    await forgetKey();
+    // Checked against the account's items when the list first loads.
+    await saveKey({ key, email: state.me.email, fingerprint: null, unverified: true });
+    return null;
+  } catch {
+    return "That link or QR code didn't work. Make a new one on your Mac, or use your recovery key.";
+  } finally {
+    pair.secret.fill(0);
+  }
 }
 
 function showBanner(text, buttonText, action) {
@@ -138,6 +219,26 @@ function showBanner(text, buttonText, action) {
   const button = $("#bannerButton");
   button.textContent = buttonText;
   button.onclick = action;
+}
+
+function showPaywall() {
+  // Checkout gives one free trial per account; don't promise a second.
+  const trial = state.me.trial_available !== false;
+  const price = document.createElement("strong");
+  price.textContent = "$5/month";
+  $("#paywallPrice").replaceChildren(price,
+    trial ? " after a 14-day free trial. Covers MeetMouse and Rhino." : ". Covers MeetMouse and Rhino.");
+  $("#checkoutMonthly").textContent = trial ? "Start free trial" : "Start Sync";
+  show("#paywall");
+}
+
+/// The unlock card. The recovery form shows whenever there is an envelope
+/// to open; `recovery: false` only when Sync isn't set up on any Mac yet.
+function showUnlock(message = "", isError = false, { recovery = true } = {}) {
+  show("#unlock");
+  $("#recoveryForm").hidden = !recovery;
+  setStatus("#unlockStatus", message, isError);
+  if (recovery) $("#recoveryInput").focus();
 }
 
 async function serverEnvelope() {
@@ -153,22 +254,20 @@ async function unlockFromStore() {
   try {
     envelope = await serverEnvelope();
   } catch (error) {
-    show("#unlock");
-    return setStatus("#unlockStatus", error.message, true);
+    return showUnlock(error.message || OFFLINE, true);
   }
   if (!envelope) {
     await forgetKey();
-    show("#unlock");
-    $("#recoveryForm").hidden = true;
-    return setStatus("#unlockStatus", "Sync isn't set up on a Mac yet. Turn it on in MeetMouse → Settings → Sync, then reload this page.");
+    return showUnlock("Sync isn't set up on a Mac yet. Turn it on in MeetMouse → Settings → Sync, then reload this page.",
+      false, { recovery: false });
   }
   const fingerprint = await envelopeFingerprint(envelope);
   const stored = await loadKey();
   if (stored?.key && stored.email && stored.email !== state.me.email) await forgetKey();
   else if (stored?.key && stored.fingerprint && stored.fingerprint !== fingerprint) {
     await forgetKey();
-    show("#unlock");
-    return setStatus("#unlockStatus", "Sync was reset on one of your Macs. Unlock again with the new recovery key.", true);
+    state.envelope = envelope;
+    return showUnlock("Sync was reset on one of your Macs. Unlock again with the new recovery key.", true);
   } else if (stored?.key) {
     state.key = stored.key;
     state.fingerprint = fingerprint;
@@ -179,8 +278,7 @@ async function unlockFromStore() {
     return route();
   }
   state.envelope = envelope;
-  show("#unlock");
-  $("#recoveryInput").focus();
+  showUnlock();
 }
 
 // ---- Sign in --------------------------------------------------------------
@@ -196,10 +294,13 @@ $("#emailForm").addEventListener("submit", async event => {
   event.preventDefault();
   const email = $("#emailInput").value.trim();
   setStatus("#signInStatus", "Sending…");
-  const body = { email, app: "web" };
-  if (location.hostname === "meetmouse.com") body.returnUrl = `${location.origin}/app`;
-  const response = await api("/api/auth/start", { method: "POST", body });
-  if (!response.ok) return setStatus("#signInStatus", await errorText(response, "Couldn't send the code."), true);
+  try {
+    // The email's link signs in on this origin and comes back to "/".
+    const response = await api("/api/auth/start", { method: "POST", body: { email, app: "web" } });
+    if (!response.ok) return setStatus("#signInStatus", await errorText(response, "Couldn't send the code."), true);
+  } catch {
+    return setStatus("#signInStatus", OFFLINE, true);
+  }
   state.email = email;
   $("#codeEmail").textContent = email;
   $("#emailForm").hidden = true;
@@ -211,14 +312,19 @@ $("#emailForm").addEventListener("submit", async event => {
 $("#codeForm").addEventListener("submit", async event => {
   event.preventDefault();
   setStatus("#signInStatus", "Checking…");
-  const response = await api("/api/auth/verify", {
-    method: "POST",
-    body: { email: state.email, code: $("#codeInput").value, cookie: true, device: { app: "web", name: "Web browser" } },
-  });
-  if (!response.ok) return setStatus("#signInStatus", await errorText(response, "That code didn't work."), true);
-  setStatus("#signInStatus", "");
-  $("#codeInput").value = "";
-  await boot();
+  try {
+    const response = await api("/api/auth/verify", {
+      method: "POST",
+      body: { email: state.email, code: $("#codeInput").value, cookie: true, device: { app: "web", name: "Web browser" } },
+    });
+    if (!response.ok) return setStatus("#signInStatus", await errorText(response, "That code didn't work."), true);
+    setStatus("#signInStatus", "");
+    $("#codeInput").value = "";
+    await boot();
+  } catch {
+    if ($("#signIn").hidden) showSignIn();
+    setStatus("#signInStatus", OFFLINE, true);
+  }
 });
 
 $("#differentEmail").addEventListener("click", () => {
@@ -231,8 +337,13 @@ $("#differentEmail").addEventListener("click", () => {
 async function checkout(plan, statusID) {
   const status = statusID === "#bannerText" ? null : statusID;
   if (status) setStatus(status, "Opening checkout…");
-  const response = await api("/api/billing/checkout", { method: "POST", body: { plan, returnTo: "web" } });
-  const reply = await response.json().catch(() => ({}));
+  let reply = {};
+  try {
+    const response = await api("/api/billing/checkout", { method: "POST", body: { plan, returnTo: "web" } });
+    reply = await response.json().catch(() => ({}));
+  } catch {
+    reply = { error: OFFLINE };
+  }
   // 409 carries the billing portal when a subscription already exists.
   if (reply.url && /^https:\/\//.test(reply.url)) return location.assign(reply.url);
   const message = reply.error || "Checkout isn't available right now.";
@@ -253,8 +364,10 @@ $("#recoveryForm").addEventListener("submit", async event => {
   setStatus("#unlockStatus", "Unlocking…");
   try {
     const envelope = state.envelope ?? await serverEnvelope();
+    if (!envelope) return setStatus("#unlockStatus", "Sync isn't set up on a Mac yet.", true);
     const key = await itemsKeyFromRecovery(recovery, envelope);
     const fingerprint = await envelopeFingerprint(envelope);
+    await forgetKey();
     await saveKey({ key, email: state.me.email, fingerprint });
     state.key = key;
     state.fingerprint = fingerprint;
@@ -273,15 +386,14 @@ $("#recoveryForm").addEventListener("submit", async event => {
 
 $("#lockButton").addEventListener("click", async () => {
   await forgetKey();
-  $("#lockButton").hidden = true;
-  history.replaceState(null, "", "/app");
+  history.replaceState(null, "", HOME);
   await unlockFromStore();
 });
 
 $("#signOutButton").addEventListener("click", async () => {
   await forgetKey();
   await api("/api/auth/logout", { method: "POST" }).catch(() => null);
-  location.replace("/app");
+  location.replace(HOME);
 });
 
 // ---- Meetings -------------------------------------------------------------
@@ -303,56 +415,99 @@ async function changedItems() {
   return [...live.values()];
 }
 
-async function sealedItem(item) {
+class Stale extends Error {}
+
+/// Throws once the key this work started with is gone (Lock, sign out, a
+/// new pairing), so nothing from before is cached, shown or kept.
+function checkGeneration(generation) {
+  if (generation !== state.generation) throw new Stale("stale");
+}
+
+async function sealedItem(item, generation) {
   const cached = await getSealed(item.id).catch(() => null);
+  checkGeneration(generation);
   if (cached && cached.version === item.version) return cached.bytes;
   const response = await api(`/api/sync/items/${APP}/${item.id}`);
   if (!response.ok) throw new Error("fetch failed");
   const bytes = new Uint8Array(await response.arrayBuffer());
+  checkGeneration(generation);
   await putSealed(item.id, { version: item.version, bytes }).catch(() => null);
   return bytes;
 }
 
-async function openMeeting(item) {
-  const bytes = await sealedItem(item);
+async function openMeeting(item, key, generation) {
+  const bytes = await sealedItem(item, generation);
   try {
-    return meetingFromPayload(item.id, await openItem(bytes, state.key, APP, item.id));
+    const meeting = meetingFromPayload(item.id, await openItem(bytes, key, APP, item.id));
+    checkGeneration(generation);
+    return meeting;
   } catch (error) {
+    if (error instanceof Stale) throw error;
     await deleteSealed(item.id).catch(() => null);
     throw error;
   }
 }
 
-async function loadMeetings() {
-  setStatus("#listStatus", "Decrypting your meetings…");
-  const items = await changedItems();
-  state.meetings.clear();
-  let failed = 0;
-  let opened = 0;
-  const queue = [...items].sort((a, b) => b.updated_at - a.updated_at);
-  const workers = Array.from({ length: Math.min(6, queue.length) }, async () => {
-    while (queue.length) {
-      const item = queue.shift();
-      try {
-        state.meetings.set(item.id, await openMeeting(item));
-        opened += 1;
-      } catch {
-        failed += 1;
-      }
-      if ((opened + failed) % 10 === 0) renderList();
-    }
-  });
-  await Promise.all(workers);
-  const stored = await loadKey();
-  if (items.length && !opened && stored?.unverified) {
-    // A paired key that opens nothing came from another account or an old key.
-    await forgetKey();
-    show("#unlock");
-    return setStatus("#unlockStatus", "That link or QR code is from a different account or an old key. Use your recovery key instead.", true);
+/// The one load in flight. route() and every row click wait on the same
+/// promise instead of starting another (which would clear the list mid-way).
+function ensureLoaded() {
+  if (state.loaded) return Promise.resolve(true);
+  if (!state.loading) {
+    const generation = state.generation;
+    const loading = loadMeetings(generation).finally(() => {
+      if (state.loading === loading) state.loading = null;
+    });
+    state.loading = loading;
   }
-  if (stored?.unverified && opened) await saveKey({ key: stored.key, email: stored.email, fingerprint: stored.fingerprint });
-  state.loaded = true;
-  setStatus("#listStatus", failed ? `${failed} meeting${failed === 1 ? "" : "s"} couldn't be opened.` : "", Boolean(failed));
+  return state.loading;
+}
+
+/// Resolves true when the list is loaded for the current key, false when
+/// the key went away meanwhile or the key turned out not to fit.
+async function loadMeetings(generation) {
+  const key = state.key;
+  setStatus("#listStatus", "Decrypting your meetings…");
+  try {
+    const items = await changedItems();
+    checkGeneration(generation);
+    const opened = new Map();
+    let failed = 0;
+    const queue = [...items].sort((a, b) => b.updated_at - a.updated_at);
+    const workers = Array.from({ length: Math.min(6, queue.length) }, async () => {
+      while (queue.length && generation === state.generation) {
+        const item = queue.shift();
+        try {
+          const meeting = await openMeeting(item, key, generation);
+          state.meetings.set(item.id, meeting);
+          opened.set(item.id, meeting);
+        } catch (error) {
+          if (error instanceof Stale) return;
+          failed += 1;
+        }
+        if ((opened.size + failed) % 10 === 0 && generation === state.generation) renderList();
+      }
+    });
+    await Promise.all(workers);
+    checkGeneration(generation);
+    const stored = await loadKey();
+    checkGeneration(generation);
+    if (items.length && !opened.size && stored?.unverified) {
+      // A paired key that opens nothing came from another account or an old key.
+      await forgetKey();
+      showUnlock("That link or QR code is from a different account or an old key. Use your recovery key instead.", true);
+      return false;
+    }
+    if (stored?.unverified && opened.size) {
+      await saveKey({ key: stored.key, email: stored.email, fingerprint: stored.fingerprint ?? state.fingerprint });
+      checkGeneration(generation);
+    }
+    state.loaded = true;
+    setStatus("#listStatus", failed ? `${failed} meeting${failed === 1 ? "" : "s"} couldn't be opened.` : "", Boolean(failed));
+    return true;
+  } catch (error) {
+    if (error instanceof Stale || generation !== state.generation) return false;
+    throw error;
+  }
 }
 
 function sortedMeetings() {
@@ -399,8 +554,18 @@ $("#searchInput").addEventListener("input", renderList);
 
 // ---- One meeting ----------------------------------------------------------
 
-const SECTION_TITLES = { Review: "Notes", Transcript: "Transcript", "Pre-Call Context": "Before the call", "Planned Questions": "Planned questions" };
-const SECTION_ORDER = ["Review", "Transcript", "Pre-Call Context", "Planned Questions"];
+// Known sections in this order; any other section shows after them under its
+// own name. "Nudges" is the live-coaching log and stays hidden, as on the Mac.
+const SECTION_TITLES = {
+  Review: "Notes",
+  "Imported Notes": "Imported notes",
+  Transcript: "Transcript",
+  "Pre-Call Context": "Before the call",
+  "Planned Questions": "Planned questions",
+};
+const SECTION_ORDER = Object.keys(SECTION_TITLES);
+const HIDDEN_SECTIONS = new Set(["Nudges"]);
+const sectionRank = name => (SECTION_ORDER.includes(name) ? SECTION_ORDER.indexOf(name) : SECTION_ORDER.length);
 
 function sectionNode(title) {
   const node = document.createElement("section");
@@ -458,10 +623,12 @@ function showMeeting(meeting) {
   setStatus("#meetingStatus", "");
   const container = $("#meetingSections");
   container.replaceChildren();
-  const sections = [...meeting.sections]
-    .filter(section => SECTION_TITLES[section.name] && section.body)
-    .sort((a, b) => SECTION_ORDER.indexOf(a.name) - SECTION_ORDER.indexOf(b.name));
-  if (!sections.some(section => section.name === "Review")) {
+  const sections = meeting.sections
+    .filter(section => section.name && section.body && !HIDDEN_SECTIONS.has(section.name))
+    .map((section, index) => ({ section, index }))
+    .sort((a, b) => sectionRank(a.section.name) - sectionRank(b.section.name) || a.index - b.index)
+    .map(entry => entry.section);
+  if (!sections.some(section => section.name === "Review" || section.name === "Imported Notes")) {
     const empty = sectionNode("Notes");
     const note = document.createElement("p");
     note.className = "muted";
@@ -470,7 +637,7 @@ function showMeeting(meeting) {
     container.append(empty);
   }
   for (const section of sections) {
-    const node = sectionNode(SECTION_TITLES[section.name]);
+    const node = sectionNode(SECTION_TITLES[section.name] ?? section.name);
     if (section.name === "Transcript") renderTranscript(node, section.body);
     else renderBlocks(node, section.body);
     container.append(node);
@@ -499,37 +666,39 @@ function showMeeting(meeting) {
 
 async function route() {
   if (!state.key) return;
+  const generation = state.generation;
   if (!state.loaded) {
     show("#list");
+    let ready;
     try {
-      await loadMeetings();
+      ready = await ensureLoaded();
     } catch (error) {
-      return setStatus("#listStatus", error.message, true);
+      if (generation === state.generation) setStatus("#listStatus", error.message || OFFLINE, true);
+      return;
     }
-    if (!state.key) return;
+    if (!ready || generation !== state.generation || !state.key) return;
   }
   const match = /^#m\/([A-Za-z0-9_-]{22})$/.exec(location.hash);
   const meeting = match && state.meetings.get(match[1]);
   if (meeting) return showMeeting(meeting);
-  if (match) history.replaceState(null, "", "/app");
+  if (match) history.replaceState(null, "", HOME);
   show("#list");
   renderList();
 }
 
-window.addEventListener("hashchange", async () => {
+window.addEventListener("hashchange", () => {
   if (location.hash.startsWith("#pair=")) {
-    await takePairingLink();
-    return boot();
+    // A new pairing in an open tab: drop the old key from this page first,
+    // so the new one is verified against the account like any other.
+    clearSession();
+    return boot().catch(bootFailed);
   }
   route();
 });
 $("#backLink").addEventListener("click", event => {
   event.preventDefault();
-  history.pushState(null, "", "/app");
+  history.pushState(null, "", HOME);
   route();
 });
 
-boot().catch(() => {
-  show("#signIn");
-  setStatus("#signInStatus", "Something went wrong. Reload to try again.", true);
-});
+boot().catch(bootFailed);

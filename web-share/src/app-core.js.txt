@@ -1,5 +1,5 @@
 // Mouse+Rhino Sync web app: the parts with no DOM. Served as
-// /app/assets/core-v1.js and imported by test/app.test.mjs, so the format
+// app.meetmouse.com/assets/core-v1.js and imported by test/app.test.mjs, so the format
 // rules below are checked against the vectors the Mac uses (tests/sync).
 //
 // What the browser keeps: only the items key (AES-GCM, imported
@@ -7,8 +7,13 @@
 //   - the recovery key: Crockford base32 → HKDF → open the envelope from
 //     GET /api/sync/key → account key → HMAC(accountKey, "meetmouse-sync-items-v1"),
 //     after which the account key and recovery key are dropped; or
-//   - the Mac's pairing link/QR: https://meetmouse.com/app#pair=<items key>.
-// The fragment never reaches the server.
+//   - the Mac's one-time pairing link/QR:
+//     https://app.meetmouse.com/#pair=<pairing id>.<one-time secret>.
+//     The Mac sealed the items key under the secret and parked the sealed
+//     bytes at POST /api/sync/pairings; GET /api/sync/pairings/<id> hands
+//     them out once (same account, 10 minutes). The fragment never reaches
+//     the server, and once used, the secret left in browser history opens
+//     nothing.
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -88,12 +93,33 @@ export function importItemsKey(raw, { extractable = false } = {}) {
   return crypto.subtle.importKey("raw", raw, "AES-GCM", extractable, ["decrypt"]);
 }
 
-/// "#pair=<base64url items key>" → raw key bytes, or null.
-export function pairingKeyFromHash(hash) {
-  const match = /^#pair=([A-Za-z0-9_-]{43})$/.exec(hash ?? "");
+/// "#pair=<pairing id>.<base64url one-time secret>" → {id, secret}, or null.
+export function pairingFromHash(hash) {
+  const match = /^#pair=([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})$/.exec(hash ?? "");
   if (!match) return null;
-  const bytes = base64URLToBytes(match[1]);
-  return bytes && bytes.length === 32 ? bytes : null;
+  const secret = base64URLToBytes(match[2]);
+  return secret && secret.length === 32 ? { id: match[1], secret } : null;
+}
+
+/// Same as SyncCrypto.sealPairing: pairing key = HKDF-SHA256(secret, no
+/// salt, "meetmouse-sync-pairing-v1"); wrapped = nonce(12) ‖ AES-GCM(items
+/// key) ‖ tag(16), AAD "meetmouse-sync-pairing-v1".
+export async function itemsKeyFromPairing(wrapped, secret, { extractable = false } = {}) {
+  const subtle = crypto.subtle;
+  const bytes = base64URLToBytes(wrapped);
+  if (!bytes || bytes.length !== 12 + 32 + 16) throw new Error("bad pairing");
+  const base = await subtle.importKey("raw", secret, "HKDF", false, ["deriveKey"]);
+  const key = await subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: enc.encode("meetmouse-sync-pairing-v1") },
+    base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+  const raw = new Uint8Array(await subtle.decrypt(
+    { name: "AES-GCM", iv: bytes.subarray(0, 12), additionalData: enc.encode("meetmouse-sync-pairing-v1") },
+    key, bytes.subarray(12)));
+  try {
+    return await importItemsKey(raw, { extractable });
+  } finally {
+    raw.fill(0);
+  }
 }
 
 /// Same as SyncCrypto.envelopeFingerprint: names the envelope a key came

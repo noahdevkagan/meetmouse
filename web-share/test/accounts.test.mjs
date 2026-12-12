@@ -7,15 +7,16 @@ import { entitlement } from "../src/entitlement.js";
 
 const worker = await loadWorker();
 // What the browser sends when the link page's own form is submitted.
-const FORM = { "Content-Type": "application/x-www-form-urlencoded", Origin: "https://meetmouse.com" };
+const APP = "https://app.meetmouse.com";
+const FORM = { "Content-Type": "application/x-www-form-urlencoded", Origin: APP };
 const b64u = buffer => Buffer.from(buffer).toString("base64url");
 
 function fixture(t, extra = {}) {
   const { db, env } = makeEnv();
   Object.assign(env, { EMAIL_PROVIDER: "test", PUBLIC_BASE_URL: "https://meetmouse.com", ...extra });
   t.after(() => db.close());
-  const req = (path, { method = "GET", body, headers = {}, session } = {}) =>
-    worker.fetch(new Request("https://meetmouse.com" + path, {
+  const req = (path, { method = "GET", body, headers = {}, session, host = "https://meetmouse.com" } = {}) =>
+    worker.fetch(new Request(host + path, {
       method,
       headers: {
         ...(session ? { Authorization: "Bearer " + session } : {}),
@@ -75,7 +76,7 @@ test("start emails a 6-digit code and a link; the code signs in once", async t =
   const me = await (await req("/api/me", { session })).json();
   assert.deepEqual(me, {
     email: "pat@example.com", entitled: false, plan: null, status: "none", renews_at: null,
-    cancel_at_period_end: false, founder: false, apps: ["rhino"],
+    cancel_at_period_end: false, founder: false, apps: ["rhino"], trial_available: true,
     sync: { read: false, write: false, read_until: null },
   });
 });
@@ -130,25 +131,41 @@ test("sign-in fails closed when no email provider is configured", async t => {
 
 test("the link page needs a click (POST) and gives the browser a session cookie", async t => {
   const { req, lastEmail, tokenFrom } = fixture(t);
-  await req("/api/auth/start", { method: "POST", body: { email: "pat@example.com", app: "web" } });
+  await req("/api/auth/start", { method: "POST", body: { email: "pat@example.com", app: "web" }, host: APP });
+  // A web sign-in link goes to the web app's own origin.
+  assert.match(lastEmail().text, /https:\/\/app\.meetmouse\.com\/auth\/link\?t=/);
   const token = tokenFrom(lastEmail());
-  const getPage = await req(`/auth/link?t=${token}`);
+  const getPage = await req(`/auth/link?t=${token}`, { host: APP });
   assert.equal(getPage.status, 200);
   assert.match(await getPage.text(), /method="post"/);
   // Prefetching the GET (mail scanners) did not use the token.
-  const post = await req("/auth/link", {
-    method: "POST", body: `t=${token}`, headers: FORM,
-  });
-  assert.equal(post.status, 200);
+  const post = await req("/auth/link", { method: "POST", body: `t=${token}`, headers: FORM, host: APP });
+  assert.equal(post.status, 303);
+  assert.equal(post.headers.get("location"), `${APP}/`);
   const cookie = post.headers.get("set-cookie");
+  // Host-only (no Domain): meetmouse.com's share pages never see it.
   assert.match(cookie, /^mm_session=[A-Za-z0-9_-]{43}; Path=\/; HttpOnly; Secure; SameSite=Lax/);
+  assert.doesNotMatch(cookie, /Domain=/i);
   const session = cookie.match(/mm_session=([^;]+)/)[1];
-  const me = await req("/api/me", { headers: { Cookie: `mm_session=${session}` } });
+  const me = await req("/api/me", { headers: { Cookie: `mm_session=${session}` }, host: APP });
   assert.equal((await me.json()).email, "pat@example.com");
-  const reuse = await req("/auth/link", {
-    method: "POST", body: `t=${token}`, headers: FORM,
-  });
+  // The cookie means nothing on meetmouse.com.
+  assert.equal((await req("/api/me", { headers: { Cookie: `mm_session=${session}` } })).status, 401);
+  const reuse = await req("/auth/link", { method: "POST", body: `t=${token}`, headers: FORM, host: APP });
   assert.equal(reuse.status, 410);
+});
+
+test("an old web sign-in link on meetmouse.com is sent on to the app origin unspent", async t => {
+  const { req, lastEmail, tokenFrom, db } = fixture(t);
+  await req("/api/auth/start", { method: "POST", body: { email: "pat@example.com", app: "web" }, host: APP });
+  const token = tokenFrom(lastEmail());
+  const post = await req("/auth/link", {
+    method: "POST", body: `t=${token}`, headers: { ...FORM, Origin: "https://meetmouse.com" },
+  });
+  assert.equal(post.status, 303);
+  assert.equal(post.headers.get("location"), `${APP}/auth/link?t=${token}`);
+  assert.equal(post.headers.get("set-cookie"), null);
+  assert.equal(db.prepare("SELECT used_at FROM login_tokens").get().used_at, null);
 });
 
 test("app links redirect to meetmouse:// with a grant that needs the PKCE verifier", async t => {
@@ -162,7 +179,7 @@ test("app links redirect to meetmouse:// with a grant that needs the PKCE verifi
     method: "POST", body: { email: "pat@example.com", app: "meetmouse", returnUrl: "meetmouse://auth", challenge },
   });
   const post = await req("/auth/link", {
-    method: "POST", body: `t=${tokenFrom(lastEmail())}`, headers: FORM,
+    method: "POST", body: `t=${tokenFrom(lastEmail())}`, headers: { ...FORM, Origin: "https://meetmouse.com" },
   });
   assert.equal(post.status, 303);
   const location = post.headers.get("location");
@@ -242,9 +259,9 @@ test("login CSRF: the link POST must come from our own page", async t => {
   // Nothing was used up; the real page (Referer only, as some browsers send) still works.
   assert.equal(db.prepare("SELECT used_at FROM login_tokens").get().used_at, null);
   const ok = await req("/auth/link", {
-    method: "POST", body: `t=${token}`, headers: { ...form, Referer: `https://meetmouse.com/auth/link?t=${token}` },
+    method: "POST", body: `t=${token}`, headers: { ...form, Referer: `${APP}/auth/link?t=${token}` }, host: APP,
   });
-  assert.equal(ok.status, 200);
+  assert.equal(ok.status, 303);
 });
 
 test("lockout: someone else asking for codes can't stop the real person signing in", async t => {
