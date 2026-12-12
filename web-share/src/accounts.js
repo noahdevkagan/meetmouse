@@ -19,7 +19,9 @@
 //       sent there before it is used.
 import { sha256Base64URL } from "./core.js";
 import { EmailNotConfigured, sendEmail, signInEmail } from "./email.js";
-import { entitlement, lapsedAt, READ_AFTER_LAPSE_DAYS, syncAccess } from "./entitlement.js";
+import {
+  effectiveSubscription, entitlement, lapsedAt, READ_AFTER_LAPSE_DAYS, syncAccess,
+} from "./entitlement.js";
 
 export const LOGIN_TTL_SECONDS = 15 * 60;
 export const GRANT_TTL_SECONDS = 5 * 60;
@@ -388,18 +390,27 @@ export async function authenticate(request, env, url) {
   return { accountID: row.account_id, email: row.email, tokenHash, deviceID: row.device_id };
 }
 
+/// The subscription row Sync is judged by: the Stripe one, or a free year
+/// for a member of a team from before Sync (entitlement.js).
+export async function accountSubscription(env, accountID, time = now()) {
+  const subscription = await env.DB.prepare(
+    `SELECT stripe_subscription_id, plan, status, current_period_end, cancel_at_period_end,
+       past_due_since, founder, lapsed_at
+     FROM subscriptions WHERE account_id = ?1`,
+  ).bind(accountID).first();
+  const grant = await env.DB.prepare("SELECT until FROM sync_grants WHERE account_id = ?1")
+    .bind(accountID).first();
+  return { subscription, grant, effective: effectiveSubscription(subscription, grant, time, env) };
+}
+
 async function me(request, env, url, reply) {
   const account = await authenticate(request, env, url);
   if (!account) return reply.error("Sign in required.", 401);
-  const subscription = await env.DB.prepare(
-    `SELECT stripe_subscription_id, plan, status, current_period_end, cancel_at_period_end, past_due_since,
-       founder, lapsed_at
-     FROM subscriptions WHERE account_id = ?1`,
-  ).bind(account.accountID).first();
+  const time = now();
+  const { subscription: stripeRow, grant, effective: subscription } = await accountSubscription(env, account.accountID, time);
   const apps = await env.DB.prepare(
     "SELECT DISTINCT app FROM devices WHERE account_id = ?1 AND app != 'web' ORDER BY app",
   ).bind(account.accountID).all();
-  const time = now();
   const state = entitlement(subscription, time, env);
   const access = syncAccess(subscription, time, env);
   const lapsed = state.entitled ? null : lapsedAt(subscription, env);
@@ -414,7 +425,9 @@ async function me(request, env, url, reply) {
     apps: (apps.results ?? []).map(row => row.app),
     // One free trial per account (billing.js checkout): the paywall only
     // promises one when Checkout will give it.
-    trial_available: !subscription?.stripe_subscription_id,
+    trial_available: !stripeRow?.stripe_subscription_id,
+    // A free year of Sync for a member of a team from before Sync.
+    comp_until: grant ? Number(grant.until) : null,
     // Synced items stay readable for 30 days after Sync lapses (web app).
     sync: {
       read: access.read,

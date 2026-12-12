@@ -261,3 +261,113 @@ export function formatDuration(minutes) {
   if (total < 60) return `${total} min`;
   return `${Math.floor(total / 60)} h ${total % 60 ? `${total % 60} min` : ""}`.trim();
 }
+
+// ---- Team spaces (Teams are part of Sync) ---------------------------------
+//
+// A Mac that is in a team syncs the membership as one more sealed item
+// (kind "team", file "team:<teamID>"): the team id and its 32-byte secret.
+// From the secret come the team's access token and notes key, the same
+// HMAC derivation as the Mac (TeamCrypto) and the /t/ page (team.js.txt).
+
+const TEAM_ID = /^[A-Za-z0-9_-]{22}$/;
+
+/// One synced item, sorted by kind. Anything else throws (counted as
+/// "couldn't be opened").
+export function syncedFromPayload(id, json) {
+  const payload = JSON.parse(json);
+  if (payload?.kind === "team") return { kind: "team", team: teamFromPayload(id, payload) };
+  return { kind: "meeting", meeting: meetingFromPayload(id, json) };
+}
+
+export function teamFromPayload(itemID, payload) {
+  if (!payload || payload.kind !== "team" || !TEAM_ID.test(payload.teamID ?? "")) throw new Error("not a team");
+  const secret = base64URLToBytes(payload.secret ?? "");
+  if (secret.length !== 32) throw new Error("bad team secret");
+  const text = value => (typeof value === "string" ? value.trim() : "");
+  const pageBase = text(payload.pageBaseURL);
+  return {
+    itemID,
+    teamID: payload.teamID,
+    secret: payload.secret,
+    name: text(payload.teamName) || "Your team",
+    memberName: text(payload.memberName),
+    // Only an https meetmouse.com page goes into an invite link.
+    pageBaseURL: /^https:\/\/([a-z0-9-]+\.)?meetmouse\.com(\/|$)/.test(pageBase) ? pageBase.replace(/\/+$/, "") : "https://meetmouse.com",
+  };
+}
+
+export function teamInviteLink(team) {
+  return `${team.pageBaseURL}/t/${team.teamID}#${team.secret}`;
+}
+
+async function hmac(secret, label) {
+  const key = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(label)));
+}
+
+/// {token, notesKey}: the bearer token the team API checks and the
+/// AES-GCM key every team note and the team name are sealed with.
+export async function teamKeys(secretBase64URL, { extractable = false } = {}) {
+  const secret = base64URLToBytes(secretBase64URL);
+  const token = bytesToBase64URL(await hmac(secret, "meetmouse-team-access-v1"));
+  const notesKey = await crypto.subtle.importKey(
+    "raw", await hmac(secret, "meetmouse-team-notes-v1"), "AES-GCM", extractable, ["decrypt"]);
+  return { token, notesKey };
+}
+
+export async function openTeamSealed(notesKey, teamID, context, nonce, ciphertext) {
+  const plain = await crypto.subtle.decrypt({
+    name: "AES-GCM",
+    iv: base64URLToBytes(nonce),
+    additionalData: enc.encode(`meetmouse-team-v1:${teamID}:${context}`),
+  }, notesKey, base64URLToBytes(ciphertext));
+  return JSON.parse(dec.decode(plain));
+}
+
+/// A shared note as the Mac's auto-share sealed it, flattened for display.
+export function teamNoteFromPayload(id, payload, createdAt = null) {
+  if (!payload || payload.schemaVersion !== 1 || !payload.note || typeof payload.note !== "object") {
+    throw new Error("not a team note");
+  }
+  const note = payload.note;
+  const str = value => (typeof value === "string" ? value : "");
+  const sections = (Array.isArray(note.sections) ? note.sections : [])
+    .map(topic => ({
+      heading: str(topic?.heading),
+      bullets: (Array.isArray(topic?.bullets) ? topic.bullets : []).filter(b => typeof b === "string"),
+    }))
+    .filter(topic => topic.heading || topic.bullets.length);
+  const nextSteps = (Array.isArray(note.nextSteps) ? note.nextSteps : [])
+    .filter(step => typeof step?.text === "string")
+    .map(step => ({ text: step.text, isDone: step.isDone === true }));
+  const title = str(note.title).trim() || "Meeting notes";
+  const author = str(payload.author).trim();
+  const summary = str(note.summary);
+  const when = note.meetingDate ? new Date(note.meetingDate) : createdAt ? new Date(createdAt * 1000) : null;
+  return {
+    id,
+    title,
+    author,
+    date: when && !Number.isNaN(when.getTime()) ? when : null,
+    durationMin: Number.isFinite(note.durationMinutes) ? note.durationMinutes : null,
+    summary,
+    sections,
+    nextSteps,
+    searchText: [title, author, summary, ...sections.flatMap(t => [t.heading, ...t.bullets]),
+      ...nextSteps.map(s => s.text)].join("\n").toLowerCase(),
+  };
+}
+
+/// Plain-text copy of a team note, like the /t/ page's "Copy notes".
+export function teamNoteMarkdown(note) {
+  const lines = [`# ${note.title}`];
+  if (note.author) lines.push(`Shared by ${note.author}`);
+  if (note.summary) lines.push("", "## Summary", note.summary);
+  for (const topic of note.sections) {
+    lines.push("", `## ${topic.heading || "Notes"}`, ...topic.bullets.map(b => `- ${b}`));
+  }
+  if (note.nextSteps.length) {
+    lines.push("", "## Next steps", ...note.nextSteps.map(s => `- [${s.isDone ? "x" : " "}] ${s.text}`));
+  }
+  return lines.join("\n") + "\n";
+}
