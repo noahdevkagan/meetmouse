@@ -3,6 +3,7 @@
 // here only as a SHA-256 hash) and an encryption key from it. Notes and the
 // team name are opaque ciphertext to the server.
 import { sha256Base64URL } from "./core.js";
+import { TEAM_GRANT_DAYS, teamAccess, teamGrantCutoff, teamGrantSeats } from "./entitlement.js";
 
 const ID = "[A-Za-z0-9_-]{22}";
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
@@ -84,8 +85,13 @@ async function readJSON(request, reply) {
 async function member(request, teamID, env, reply) {
   const authorization = request.headers.get("authorization") ?? "";
   if (!authorization.startsWith("Bearer ")) return { failure: reply.error("Team access token required.", 401) };
-  const token = authorization.slice("Bearer ".length);
-  if (token.length < 20 || token.length > 100) return { failure: reply.error("Invalid team access token.", 401) };
+  return memberByToken(authorization.slice("Bearer ".length), teamID, env, reply);
+}
+
+async function memberByToken(token, teamID, env, reply) {
+  if (typeof token !== "string" || token.length < 20 || token.length > 100) {
+    return { failure: reply.error("Invalid team access token.", 401) };
+  }
   const team = await env.DB.prepare(
     "SELECT id, access_hash, name_nonce, name_ciphertext, created_at FROM teams WHERE id = ?1",
   ).bind(teamID).first();
@@ -96,12 +102,26 @@ async function member(request, teamID, env, reply) {
   return { team };
 }
 
+/// Teams are part of Sync now. The account-free create (old $40 team
+/// license, MeetMouse 0.41 and older) stays open so licensed buyers on old
+/// versions can still start their team, until TEAMS_LEGACY_CREATE is "closed".
+export function legacyCreateOpen(env) {
+  return env?.TEAMS_LEGACY_CREATE !== "closed";
+}
+
 async function createTeam(request, env, reply) {
+  if (!legacyCreateOpen(env)) {
+    return reply.error("Team spaces are part of Mouse+Rhino Sync now. Update MeetMouse and turn on Sync to start a team.", 410);
+  }
   // Account-free like share links: the client IP is the abuse-control key,
   // used by the rate limiter only and never stored.
   const clientKey = request.headers.get("cf-connecting-ip") ?? "local-development";
   const limit = await env.CREATE_RATE_LIMITER.limit({ key: clientKey });
   if (!limit.success) return reply.error("Too many requests. Try again shortly.", 429);
+  return insertTeam(request, env, reply);
+}
+
+async function insertTeam(request, env, reply) {
   const { body, failure } = await readJSON(request, reply);
   if (failure) return failure;
   const invalid = validateCreateTeam(body);
@@ -121,8 +141,8 @@ async function createTeam(request, env, reply) {
   return reply.json({ id: body.id }, 201);
 }
 
-async function readTeam(request, teamID, env, reply) {
-  const { team, failure } = await member(request, teamID, env, reply);
+async function readTeam(request, teamID, env, reply, check = member) {
+  const { team, failure } = await check(request, teamID, env, reply);
   if (failure) return failure;
   const now = Math.floor(Date.now() / 1000);
   const count = await env.DB.prepare(
@@ -138,8 +158,8 @@ async function readTeam(request, teamID, env, reply) {
 
 // Newest shared first. `before` is "<created_at>.<id>" from the last row
 // of the previous page.
-async function listNotes(request, teamID, env, reply, url) {
-  const { failure } = await member(request, teamID, env, reply);
+async function listNotes(request, teamID, env, reply, url, check = member) {
+  const { failure } = await check(request, teamID, env, reply);
   if (failure) return failure;
   const now = Math.floor(Date.now() / 1000);
   let beforeTime = Number.MAX_SAFE_INTEGER;
@@ -235,6 +255,83 @@ export async function handleTeam(route, request, env, url, reply) {
   if (route.action === "note" && method === "PUT") return putNote(request, route.teamID, route.noteID, env, reply);
   if (route.action === "note" && method === "DELETE") return deleteNote(request, route.teamID, route.noteID, env, reply);
   return null;
+}
+
+// ---- Teams for Sync accounts (/api/sync/teams) -----------------------------
+//
+// A team is Sync accounts sharing a space. These routes sit behind a signed-in
+// account (session cookie on app.meetmouse.com, Bearer session from the Mac)
+// and the rules in entitlement.js; the team's own access token, derived from
+// the secret, travels in X-Team-Access because Authorization carries the
+// session. The server still never sees the secret or anything readable.
+//
+//   POST /api/sync/teams                   create (needs active Sync)
+//   GET  /api/sync/teams/<id>              name (sealed) + note count  } web app,
+//   GET  /api/sync/teams/<id>/notes?before= sealed notes, newest first } Sync read
+//   POST /api/sync/teams/<id>/claim        free year of Sync for a member of a
+//                                          team made before TEAM_GRANT_CUTOFF
+
+export function syncTeamRoute(pathname) {
+  if (pathname === "/api/sync/teams") return { action: "create" };
+  let match = pathname.match(new RegExp(`^/api/sync/teams/(${ID})$`));
+  if (match) return { action: "team", teamID: match[1] };
+  match = pathname.match(new RegExp(`^/api/sync/teams/(${ID})/notes$`));
+  if (match) return { action: "notes", teamID: match[1] };
+  match = pathname.match(new RegExp(`^/api/sync/teams/(${ID})/claim$`));
+  if (match) return { action: "claim", teamID: match[1] };
+  return null;
+}
+
+const teamHeader = (request, teamID, env, reply) =>
+  memberByToken(request.headers.get("x-team-access") ?? "", teamID, env, reply);
+
+async function claimFreeYear(request, teamID, env, account, reply, time) {
+  const cutoff = teamGrantCutoff(env);
+  if (cutoff === null) return reply.error("There's no free year on offer.", 404);
+  const { team, failure } = await teamHeader(request, teamID, env, reply);
+  if (failure) return failure;
+  if (Number(team.created_at) >= cutoff) {
+    return reply.error("The free year is for teams from before Sync. This team is newer.", 403);
+  }
+  const existing = await env.DB.prepare("SELECT until FROM sync_grants WHERE account_id = ?1")
+    .bind(account.accountID).first();
+  if (existing) return reply.json({ until: Number(existing.until), claimed: false });
+  const used = await env.DB.prepare("SELECT count(*) AS n FROM sync_grants WHERE team_id = ?1")
+    .bind(teamID).first();
+  if (Number(used?.n ?? 0) >= teamGrantSeats(env)) {
+    return reply.error("Every free seat for this team has been claimed.", 409);
+  }
+  const until = time + TEAM_GRANT_DAYS * 24 * 60 * 60;
+  // The primary key keeps it to one per account if two claims race.
+  await env.DB.prepare(
+    `INSERT INTO sync_grants (account_id, until, reason, team_id, created_at)
+     VALUES (?1, ?2, 'team', ?3, ?4) ON CONFLICT (account_id) DO NOTHING`,
+  ).bind(account.accountID, until, teamID, time).run();
+  const row = await env.DB.prepare("SELECT until FROM sync_grants WHERE account_id = ?1")
+    .bind(account.accountID).first();
+  return reply.json({ until: Number(row.until), claimed: true }, 201);
+}
+
+/// `subscription` is the account's effective subscription (accounts.js
+/// accountSubscription). Returns a Response, or null for an unknown path.
+export async function handleSyncTeam(route, request, env, url, account, subscription, reply, time) {
+  const method = request.method;
+  const access = teamAccess(subscription, time, env);
+  if (route.action === "create" && method === "POST") {
+    if (!access.create) return reply.error("Starting a team is part of Sync. Turn on Sync first.", 402);
+    const limit = await env.CREATE_RATE_LIMITER.limit({ key: `account:${account.accountID}` });
+    if (!limit.success) return reply.error("Too many requests. Try again shortly.", 429);
+    return insertTeam(request, env, reply);
+  }
+  if (route.action === "claim" && method === "POST") {
+    return claimFreeYear(request, route.teamID, env, account, reply, time);
+  }
+  if ((route.action === "team" || route.action === "notes") && method === "GET") {
+    if (!access.read) return reply.error("Sync isn't active on this account.", 402);
+    if (route.action === "team") return readTeam(request, route.teamID, env, reply, teamHeader);
+    return listNotes(request, route.teamID, env, reply, url, teamHeader);
+  }
+  return reply.error("Method not allowed.", 405);
 }
 
 export const EMPTY_TEAM_LIFETIME_SECONDS = 90 * 24 * 60 * 60;

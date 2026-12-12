@@ -2875,3 +2875,28 @@ no SwiftUI environment.
   first upload is lost from the queue, but the next scan queues a delete for any tracked file
   gone from disk, so it self-heals within one pass. Rhino needed the `uploading` marker
   because its scan can't tell a delete from retention.
+
+## 2026-12-11: Sync PR 5, Teams folded into Sync
+
+- **Team spaces stay as they are; Sync adds an account layer on top.** Same `teams` /
+  `team_notes` tables, same /t/ pages and `/api/teams` routes, same secret-derived crypto.
+  A Sync account's team is the old team plus a sealed `kind: "team"` sync item holding the
+  secret, so a new Mac and the web app (which only ever has the items key) can read it.
+- **Web reads go through `/api/sync/teams/...`, not `/api/teams`.** The app origin
+  authenticates with the session cookie, so the team token moves to `X-Team-Access`, and
+  the route can check Sync read access (402) server-side. No team content on meetmouse.com
+  share pages.
+- **Join doesn't need Sync.** Joining by link still works on any Mac (the Team tab must keep
+  working without Sync); reading the team on the web is what needs Sync.
+- **Create:** Sync accounts create via `POST /api/sync/teams`; the old license path stays
+  until `TEAMS_LEGACY_CREATE = "closed"` (flip after the Mac release ships), which 410s with
+  an "update MeetMouse and turn on Sync" message.
+- **Free year for old team seats is a comp grant, not a Stripe coupon.** `sync_grants` row per
+  account, one year from the claim, `TEAM_GRANT_SEATS` (25) per team, only for teams created
+  before `TEAM_GRANT_CUTOFF`. `effectiveSubscription` merges it with Stripe: an entitled real
+  subscription wins; an expired grant reads as canceled at `until` with no grace (so the
+  30-day read window counts from then). No card needed, nothing to cancel.
+- **One team per account, membership follows the account.** Leave on one Mac deletes the item;
+  other Macs see the tombstone and leave too. A Mac that is already on another team never gets
+  switched by a synced item; a Mac with no team adopts the newest one put in the pass. Adopted
+  memberships set `joinedAt` to now, so only new meetings auto-share from that Mac.

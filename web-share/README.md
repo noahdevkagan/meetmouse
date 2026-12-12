@@ -151,8 +151,11 @@ routes answer 503.
 | `GET /api/sync/key` | The sealed account-key envelope `{v, salt, nonce, ciphertext}` (opened with the recovery key on a new Mac). 404 if none. |
 | `PUT /api/sync/key` `{envelope}` | Create once; 409 if one exists. |
 | `DELETE /api/sync/key` | Start over (lost recovery key): wipes the envelope, every item and its blobs. |
+| `POST /api/sync/teams` | Create a team from a Sync account (same body as `/api/teams/create`). Needs Sync (402). |
+| `GET /api/sync/teams/<id>`, `GET /api/sync/teams/<id>/notes?before=` | Read a team for the web app: session + Sync read access (402) + `X-Team-Access: <team access token>`. Sealed name and notes, as `/api/teams`. |
+| `POST /api/sync/teams/<id>/claim` | One free year of Sync for a member of a team made before `TEAM_GRANT_CUTOFF` (unix seconds; unset = 404). `TEAM_GRANT_SEATS` (default 25) accounts per team (409 past it); 403 for newer teams; idempotent per account. Stored in `sync_grants`. |
 
-`<app>` is `meetmouse` or `rhino`; `<id>` is 22 base64url characters (an HMAC
+`<app>` is `meetmouse` or `rhino`; a MeetMouse item is a meeting or, `kind: "team"`, the account's team membership (file name `team:<teamID>`); `<id>` is 22 base64url characters (an HMAC
 of the file name, so it says nothing). Writes need an entitled account; reads
 and deletes keep working for 30 days after Sync lapses so people can export.
 The sealing format (AES-GCM, HKDF recovery wrap) is pinned by shared vectors

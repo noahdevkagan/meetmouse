@@ -5,20 +5,27 @@
 // non-extractable CryptoKey. Read-only in v1.
 import {
   WrongRecoveryKey, envelopeFingerprint, formatDuration, itemsKeyFromPairing, itemsKeyFromRecovery,
-  markdownBlocks, matches, meetingFromPayload, openItem, pairingFromHash, parseRecoveryKey, parseTranscript,
+  markdownBlocks, matches, openItem, openTeamSealed, pairingFromHash, parseRecoveryKey, parseTranscript,
+  syncedFromPayload, teamInviteLink, teamKeys, teamNoteFromPayload, teamNoteMarkdown,
 } from "/assets/core-v1.js";
 
 const APP = "meetmouse";
 const HOME = "/";
 const OFFLINE = "Couldn't reach MeetMouse. Try again.";
 const $ = selector => document.querySelector(selector);
-const views = ["#loading", "#signIn", "#paywall", "#unlock", "#list", "#meeting"];
+const views = ["#loading", "#signIn", "#paywall", "#unlock", "#list", "#meeting", "#team", "#teamNote"];
+// Views reached once unlocked carry the Meetings / Team tabs.
+const TABBED = new Set(["#list", "#meeting", "#team", "#teamNote"]);
 
 const state = {
   me: null,
   key: null,          // CryptoKey (AES-GCM, decrypt only, non-extractable)
   fingerprint: null,  // the envelope the key belongs to
   meetings: new Map(),
+  // Team spaces this account is in, from kind "team" sync items:
+  // teamID → {team, keys, notes: Map, next, loaded, loading, name}.
+  teams: new Map(),
+  teamID: null,       // the team the Team tab shows
   loaded: false,
   email: "",
   envelope: null,
@@ -32,6 +39,12 @@ const state = {
 
 function show(view) {
   for (const id of views) $(id).hidden = id !== view;
+  $("#tabs").hidden = !TABBED.has(view);
+  const onTeam = view === "#team" || view === "#teamNote";
+  for (const [tab, current] of [["#tabMeetings", !onTeam], ["#tabTeam", onTeam]]) {
+    if (current) $(tab).setAttribute("aria-current", "page");
+    else $(tab).removeAttribute("aria-current");
+  }
   window.scrollTo(0, 0);
 }
 
@@ -84,9 +97,12 @@ function clearSession() {
   state.fingerprint = null;
   state.envelope = null;
   state.meetings.clear();
+  state.teams.clear();
+  state.teamID = null;
   state.loaded = false;
   $("#lockButton").hidden = true;
   $("#meetings").replaceChildren();
+  $("#teamNotes").replaceChildren();
 }
 
 async function forgetKey() {
@@ -435,12 +451,13 @@ async function sealedItem(item, generation) {
   return bytes;
 }
 
-async function openMeeting(item, key, generation) {
+/// {kind: "meeting", meeting} or {kind: "team", team}.
+async function openSynced(item, key, generation) {
   const bytes = await sealedItem(item, generation);
   try {
-    const meeting = meetingFromPayload(item.id, await openItem(bytes, key, APP, item.id));
+    const synced = syncedFromPayload(item.id, await openItem(bytes, key, APP, item.id));
     checkGeneration(generation);
-    return meeting;
+    return synced;
   } catch (error) {
     if (error instanceof Stale) throw error;
     await deleteSealed(item.id).catch(() => null);
@@ -477,9 +494,10 @@ async function loadMeetings(generation) {
       while (queue.length && generation === state.generation) {
         const item = queue.shift();
         try {
-          const meeting = await openMeeting(item, key, generation);
-          state.meetings.set(item.id, meeting);
-          opened.set(item.id, meeting);
+          const synced = await openSynced(item, key, generation);
+          if (synced.kind === "team") addTeam(synced.team);
+          else state.meetings.set(item.id, synced.meeting);
+          opened.set(item.id, synced);
         } catch (error) {
           if (error instanceof Stale) return;
           failed += 1;
@@ -662,6 +680,278 @@ function showMeeting(meeting) {
   };
 }
 
+// ---- Team space -----------------------------------------------------------
+//
+// Teams are part of Sync: the Mac syncs each team it's in as a sealed item
+// holding the team secret. Notes are read through /api/sync/teams/<id>/notes
+// (this session + Sync read, the team token in X-Team-Access) and opened here
+// with the team's notes key. Read-only, like the rest of the web app.
+
+function addTeam(team) {
+  const known = state.teams.get(team.teamID);
+  if (known && known.team.secret === team.secret) return;
+  state.teams.set(team.teamID, {
+    team, keys: null, name: team.name, notes: new Map(), next: null, loaded: false, loading: null, failed: 0,
+  });
+}
+
+function teamAPI(entry, path) {
+  return fetch(`/api/sync/teams/${encodeURIComponent(entry.team.teamID)}${path}`, {
+    credentials: "same-origin",
+    cache: "no-store",
+    headers: { "X-Team-Access": entry.keys.token },
+  });
+}
+
+async function teamProblem(response) {
+  if (response.status === 402) return "Sync isn't active on this account, so the team space is closed here. The Mac app's Team tab still works.";
+  if (response.status === 403 || response.status === 404) return "This team is gone or its link changed. Rejoin it from MeetMouse on your Mac.";
+  return errorText(response, "Couldn't load your team's notes. Try again.");
+}
+
+/// Loads one more page of the team's notes (the first when none yet).
+async function loadTeamPage(entry, generation) {
+  if (!entry.keys) {
+    entry.keys = await teamKeys(entry.team.secret);
+    checkGeneration(generation);
+    const info = await teamAPI(entry, "");
+    checkGeneration(generation);
+    if (!info.ok) throw new Error(await teamProblem(info));
+    const team = await info.json();
+    try {
+      const sealedName = await openTeamSealed(entry.keys.notesKey, entry.team.teamID, "name", team.nameNonce, team.nameCiphertext);
+      if (typeof sealedName?.name === "string" && sealedName.name.trim()) entry.name = sealedName.name.trim();
+    } catch { /* keep the name the Mac synced */ }
+    checkGeneration(generation);
+  }
+  const response = await teamAPI(entry, `/notes${entry.next ? `?before=${encodeURIComponent(entry.next)}` : ""}`);
+  checkGeneration(generation);
+  if (!response.ok) throw new Error(await teamProblem(response));
+  const page = await response.json();
+  for (const row of page.notes ?? []) {
+    try {
+      const payload = await openTeamSealed(entry.keys.notesKey, entry.team.teamID, row.id, row.nonce, row.ciphertext);
+      entry.notes.set(row.id, teamNoteFromPayload(row.id, payload, row.createdAt));
+    } catch {
+      entry.failed += 1;
+    }
+  }
+  checkGeneration(generation);
+  entry.next = page.next ?? null;
+  entry.loaded = true;
+}
+
+function ensureTeamLoaded(entry, generation) {
+  if (entry.loaded) return Promise.resolve();
+  if (!entry.loading) {
+    entry.loading = loadTeamPage(entry, generation).finally(() => { entry.loading = null; });
+  }
+  return entry.loading;
+}
+
+function currentTeam() {
+  if (!state.teams.size) return null;
+  if (!state.teams.has(state.teamID)) {
+    state.teamID = [...state.teams.values()].sort((a, b) => a.name.localeCompare(b.name))[0].team.teamID;
+  }
+  return state.teams.get(state.teamID);
+}
+
+const noteDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+
+function teamNoteMeta(note) {
+  return [
+    note.author || "A teammate",
+    note.date ? noteDate.format(note.date) : "",
+    note.durationMin ? `${note.durationMin} min` : "",
+  ].filter(Boolean).join(" · ");
+}
+
+function renderTeam() {
+  const entry = currentTeam();
+  $("#teamEmpty").hidden = Boolean(entry);
+  $("#teamBar").hidden = !entry;
+  $("#teamSearch").hidden = !entry;
+  if (!entry) {
+    $("#teamName").textContent = "Team";
+    $("#teamNotes").replaceChildren();
+    $("#teamMore").hidden = true;
+    setStatus("#teamStatus", "");
+    return;
+  }
+  $("#teamName").textContent = entry.name;
+  const picker = $("#teamPicker");
+  picker.hidden = state.teams.size < 2;
+  if (!picker.hidden) {
+    picker.replaceChildren(...[...state.teams.values()]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map(other => {
+        const option = document.createElement("option");
+        option.value = other.team.teamID;
+        option.textContent = other.name;
+        option.selected = other === entry;
+        return option;
+      }));
+  }
+  $("#teamMeta").textContent = entry.team.memberName ? `You share as ${entry.team.memberName}` : "";
+  const query = $("#teamSearch").value.trim().toLowerCase();
+  const notes = [...entry.notes.values()]
+    .sort((a, b) => (b.date?.getTime() ?? 0) - (a.date?.getTime() ?? 0))
+    .filter(note => !query || note.searchText.includes(query));
+  $("#teamNotes").replaceChildren(...notes.map(note => {
+    const row = document.createElement("li");
+    const link = document.createElement("a");
+    link.href = `#team/${note.id}`;
+    link.className = "meeting-row";
+    const title = document.createElement("span");
+    title.className = "meeting-title";
+    title.textContent = note.title;
+    const meta = document.createElement("span");
+    meta.className = "meeting-meta";
+    meta.textContent = teamNoteMeta(note);
+    link.append(title, meta);
+    row.append(link);
+    return row;
+  }));
+  $("#teamMore").hidden = !entry.next;
+  if (!entry.loaded) return;
+  if (!entry.notes.size) {
+    setStatus("#teamStatus", "No notes yet. They appear here as teammates finish meetings in MeetMouse.");
+  } else if (!notes.length) {
+    setStatus("#teamStatus", entry.next ? "No match in the notes loaded so far. Load older notes to search further back." : "No notes match that search.");
+  } else if (entry.failed) {
+    setStatus("#teamStatus", `${entry.failed} note${entry.failed === 1 ? "" : "s"} couldn't be opened.`, true);
+  } else {
+    setStatus("#teamStatus", query ? `${notes.length} match${notes.length === 1 ? "" : "es"}` : "");
+  }
+}
+
+function showTeamNote(entry, note) {
+  show("#teamNote");
+  $("#teamNoteTitle").textContent = note.title;
+  $("#teamNoteMeta").textContent = `${entry.name} · ${teamNoteMeta(note)}`;
+  setStatus("#teamNoteStatus", "");
+  const container = $("#teamNoteSections");
+  container.replaceChildren();
+  if (note.summary) {
+    const node = sectionNode("Summary");
+    const text = document.createElement("p");
+    text.textContent = note.summary;
+    node.append(text);
+    container.append(node);
+  }
+  if (note.sections.length) {
+    const node = sectionNode("Notes");
+    for (const topic of note.sections) {
+      if (topic.heading) {
+        const heading = document.createElement("h3");
+        heading.textContent = topic.heading;
+        node.append(heading);
+      }
+      const list = document.createElement("ul");
+      for (const bullet of topic.bullets) {
+        const row = document.createElement("li");
+        row.textContent = bullet;
+        list.append(row);
+      }
+      node.append(list);
+    }
+    container.append(node);
+  }
+  if (note.nextSteps.length) {
+    const node = sectionNode("Next steps");
+    const list = document.createElement("ul");
+    list.className = "actions";
+    for (const step of note.nextSteps) {
+      const row = document.createElement("li");
+      if (step.isDone) row.className = "done";
+      const check = document.createElement("span");
+      check.textContent = step.isDone ? "☑" : "☐";
+      const text = document.createElement("span");
+      text.textContent = step.text;
+      row.append(check, text);
+      list.append(row);
+    }
+    node.append(list);
+    container.append(node);
+  }
+  if (!container.childElementCount) {
+    const node = sectionNode("Notes");
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "This note is empty.";
+    node.append(empty);
+    container.append(node);
+  }
+  $("#teamCopy").onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(teamNoteMarkdown(note));
+      setStatus("#teamNoteStatus", "Copied.");
+    } catch {
+      setStatus("#teamNoteStatus", "Couldn't copy. Select the text instead.", true);
+    }
+  };
+}
+
+async function routeTeam(generation) {
+  const entry = currentTeam();
+  const match = /^#team\/([A-Za-z0-9_-]{22})$/.exec(location.hash);
+  if (!entry) {
+    if (match) history.replaceState(null, "", "#team");
+    show("#team");
+    return renderTeam();
+  }
+  if (!entry.loaded) {
+    show("#team");
+    renderTeam();
+    setStatus("#teamStatus", "Decrypting your team's notes…");
+    try {
+      await ensureTeamLoaded(entry, generation);
+    } catch (error) {
+      if (error instanceof Stale || generation !== state.generation) return;
+      return setStatus("#teamStatus", error.message || OFFLINE, true);
+    }
+    if (generation !== state.generation) return;
+  }
+  const note = match && entry.notes.get(match[1]);
+  if (note) return showTeamNote(entry, note);
+  if (match) history.replaceState(null, "", "#team");
+  show("#team");
+  renderTeam();
+}
+
+$("#teamSearch").addEventListener("input", renderTeam);
+$("#teamPicker").addEventListener("change", event => {
+  state.teamID = event.target.value;
+  history.replaceState(null, "", "#team");
+  route();
+});
+$("#teamMore").addEventListener("click", async () => {
+  const entry = currentTeam();
+  if (!entry || entry.loading) return;
+  const generation = state.generation;
+  $("#teamMore").disabled = true;
+  try {
+    entry.loading = loadTeamPage(entry, generation).finally(() => { entry.loading = null; });
+    await entry.loading;
+    renderTeam();
+  } catch (error) {
+    if (!(error instanceof Stale) && generation === state.generation) setStatus("#teamStatus", error.message || OFFLINE, true);
+  } finally {
+    $("#teamMore").disabled = false;
+  }
+});
+$("#inviteButton").addEventListener("click", async () => {
+  const entry = currentTeam();
+  if (!entry) return;
+  try {
+    await navigator.clipboard.writeText(teamInviteLink(entry.team));
+    setStatus("#teamStatus", "Invite link copied. Anyone with it can read and add notes, so send it only to teammates. Each needs Sync to see the team here.");
+  } catch {
+    setStatus("#teamStatus", "Couldn't copy the invite link. Copy it from Settings → Team in MeetMouse instead.", true);
+  }
+});
+
 // ---- Routing --------------------------------------------------------------
 
 async function route() {
@@ -678,6 +968,7 @@ async function route() {
     }
     if (!ready || generation !== state.generation || !state.key) return;
   }
+  if (location.hash === "#team" || location.hash.startsWith("#team/")) return routeTeam(generation);
   const match = /^#m\/([A-Za-z0-9_-]{22})$/.exec(location.hash);
   const meeting = match && state.meetings.get(match[1]);
   if (meeting) return showMeeting(meeting);

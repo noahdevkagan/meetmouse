@@ -95,3 +95,56 @@ export function syncAccess(subscription, now, env) {
   const read = lapsed !== null && now <= lapsed + READ_AFTER_LAPSE_DAYS * 24 * 60 * 60;
   return { write: false, read };
 }
+
+// ---- Comped Sync (teams from before Sync) ---------------------------------
+//
+// Teams are part of Sync now. Members of a team made with the old $40 team
+// license get one free year of Sync each (sync_grants, migration 0007). A
+// live grant counts as an active subscription that ends at `until`, so the
+// same lapse and 30-day read rules apply when it runs out.
+export const TEAM_GRANT_DAYS = 365;
+export const DEFAULT_TEAM_GRANT_SEATS = 25;
+
+/// The subscription row the rules above should judge: the real one while
+/// it grants Sync, else a live grant, else whichever lapsed later.
+export function effectiveSubscription(subscription, grant, now, env) {
+  const until = num(grant?.until);
+  if (until === null) return subscription ?? null;
+  if (subscription && entitlement(subscription, now, env).entitled) return subscription;
+  // A free year ends on the day, with no card-retry grace: once it's over
+  // it reads as canceled at `until`, so the 30-day read window starts there.
+  const over = until <= now;
+  const comp = {
+    status: over ? "canceled" : "active",
+    current_period_end: until,
+    past_due_since: null,
+    lapsed_at: over ? until : null,
+    comp: true,
+  };
+  if (until > now || !subscription) return comp;
+  const real = lapsedAt(subscription, env);
+  return real !== null && real > lapsedAt(comp, env) ? subscription : comp;
+}
+
+/// What a Sync account may do with team spaces. A team is Sync accounts
+/// sharing a space: creating one from an account takes active Sync, and the
+/// web app's Team tab reads like the rest of the synced data (30 days on
+/// after a lapse). Team pages (/t/) and the Mac's own Team tab don't go
+/// through accounts and are unchanged.
+export function teamAccess(subscription, now, env) {
+  const access = syncAccess(subscription, now, env);
+  return { create: access.write, read: access.read };
+}
+
+/// Seats one old team can claim free years for.
+export function teamGrantSeats(env) {
+  const seats = Number(env?.TEAM_GRANT_SEATS ?? DEFAULT_TEAM_GRANT_SEATS);
+  return Number.isInteger(seats) && seats >= 0 ? seats : DEFAULT_TEAM_GRANT_SEATS;
+}
+
+/// Teams created before this time (unix seconds, TEAM_GRANT_CUTOFF) are
+/// "from before Sync". Unset → no free years on offer.
+export function teamGrantCutoff(env) {
+  const cutoff = Number(env?.TEAM_GRANT_CUTOFF);
+  return Number.isInteger(cutoff) && cutoff > 0 ? cutoff : null;
+}

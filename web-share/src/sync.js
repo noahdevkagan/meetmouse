@@ -14,11 +14,13 @@
 //   DELETE /api/sync/key                → start over: envelope and every item
 //   POST   /api/sync/pairings {wrapped} → {id, expires_at}: one-time pairing
 //   GET    /api/sync/pairings/<id>      → {wrapped}, once, same account, 10 min
+//   /api/sync/teams…                    team spaces for Sync accounts (teams.js)
 //
 // Access: writes need an entitled account; reads (and deletes) stay open
 // for READ_AFTER_LAPSE_DAYS after Sync lapses so people can export.
-import { authenticate, randomToken, readJSON } from "./accounts.js";
+import { accountSubscription, authenticate, randomToken, readJSON } from "./accounts.js";
 import { syncAccess } from "./entitlement.js";
+import { handleSyncTeam, syncTeamRoute } from "./teams.js";
 
 export const SYNC_APPS = new Set(["meetmouse", "rhino"]);
 export const MAX_ITEM_BYTES = 8 * 1024 * 1024;
@@ -59,11 +61,9 @@ export function objectKey(accountID, app, itemID, seq) {
 const changed = result => Number(result?.meta?.changes ?? result?.changes ?? 0);
 
 async function access(env, accountID) {
-  const subscription = await env.DB.prepare(
-    `SELECT status, current_period_end, past_due_since, lapsed_at
-     FROM subscriptions WHERE account_id = ?1`,
-  ).bind(accountID).first();
-  return syncAccess(subscription, now(), env);
+  const time = now();
+  const { effective } = await accountSubscription(env, accountID, time);
+  return syncAccess(effective, time, env);
 }
 
 async function nextSeq(env, accountID) {
@@ -313,10 +313,17 @@ export async function sweepExpiredPairings(env, time) {
 
 /// Returns a Response for a sync route, or null.
 export async function handleSync(request, env, url, reply) {
-  const route = syncRoute(url.pathname);
-  if (!route) return null;
+  const teamRoute = syncTeamRoute(url.pathname);
+  const route = teamRoute ? null : syncRoute(url.pathname);
+  if (!route && !teamRoute) return null;
   const account = await authenticate(request, env, url);
   if (!account) return reply.error("Sign in required.", 401);
+  if (teamRoute) {
+    // Team spaces live in D1, not the Sync bucket (teams.js).
+    const time = now();
+    const { effective } = await accountSubscription(env, account.accountID, time);
+    return handleSyncTeam(teamRoute, request, env, url, account, effective, reply, time);
+  }
   if (!env.SYNC_BUCKET) return reply.error("Sync storage isn't set up yet.", 503);
   const method = request.method;
   if (route.action === "item") {

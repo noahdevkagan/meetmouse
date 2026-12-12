@@ -214,6 +214,46 @@ enum RecoveryKey {
 /// What one synced meeting carries: the session file verbatim (notes, AI
 /// review and transcript all live in the .md), its sidecar and chat, plus
 /// the few fields a list view needs without parsing markdown.
+/// This Mac's team membership as a synced item (Teams are part of Sync): a
+/// new Mac signed in to the same account joins the team by itself, and the
+/// web app reads the team's notes with the secret. Item id from file name
+/// `team:<teamID>`. Sealed like every item, so the server sees only bytes.
+/// Per-Mac state (what was shared, auto-share, the hold) stays on the Mac.
+struct SyncTeamPayload: Codable, Equatable, Sendable {
+    var schemaVersion = 1
+    var kind = "team"
+    let teamID: String
+    let secret: String
+    let teamName: String
+    let memberName: String
+    let memberID: String
+    let apiBaseURL: String
+    let pageBaseURL: String
+
+    static func fileName(teamID: String) -> String { "team:\(teamID)" }
+
+    func encoded() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(self)
+    }
+
+    static func decode(_ data: Data) throws -> SyncTeamPayload {
+        let payload = try JSONDecoder().decode(SyncTeamPayload.self, from: data)
+        guard payload.kind == "team", payload.teamID.count == 22,
+              SyncCrypto.dataFromBase64URL(payload.secret)?.count == 32 else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "not a team"))
+        }
+        return payload
+    }
+
+    /// The `kind` of an opened item ("meeting", "team"); nil if unreadable.
+    static func kind(of data: Data) -> String? {
+        struct Kind: Decodable { let kind: String? }
+        return (try? JSONDecoder().decode(Kind.self, from: data))?.kind
+    }
+}
+
 struct SyncMeetingPayload: Codable, Equatable, Sendable {
     var schemaVersion = 1
     var kind = "meeting"

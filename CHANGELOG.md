@@ -7,6 +7,10 @@ to commit subjects since the previous tag.
 
 Keep bullets short and user-facing — what changed for *them*, not how.
 
+## Unreleased
+
+- Teams are part of Sync now: with Sync on, Create team works without a team license, your team follows you to a new Mac, and app.meetmouse.com has a Team tab with everyone's shared notes. Bought a team license before? Your team keeps working, and each teammate can claim a free year of Sync in Settings → Sync.
+
 ## 0.40.0 — 2026-12-03
 
 - Calls on your Mac's speakers: MeetMouse now keeps the other side's voice out of your microphone before it transcribes, instead of trying to spot the copied words afterwards. Fewer of their sentences show up under "You", and your own words are no longer transcribed out of two voices at once. If both of you talk at the same moment with the speakers turned up, some of your words in that moment can be missed. Headphones are unaffected.

@@ -76,7 +76,7 @@ test("start emails a 6-digit code and a link; the code signs in once", async t =
   const me = await (await req("/api/me", { session })).json();
   assert.deepEqual(me, {
     email: "pat@example.com", entitled: false, plan: null, status: "none", renews_at: null,
-    cancel_at_period_end: false, founder: false, apps: ["rhino"], trial_available: true,
+    cancel_at_period_end: false, founder: false, apps: ["rhino"], trial_available: true, comp_until: null,
     sync: { read: false, write: false, read_until: null },
   });
 });
