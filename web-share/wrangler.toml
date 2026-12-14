@@ -49,9 +49,10 @@ PUBLIC_BASE_URL = "https://meetmouse.com"
 EMAIL_PROVIDER = "sendfox"
 EMAIL_FROM = "MeetMouse <signin@meetmouse.com>"
 SYNC_GRACE_DAYS = "3"
-# STRIPE_PRICE_MONTHLY = "price_..."      # $5/month recurring price
-# STRIPE_PRICE_ANNUAL = "price_..."       # $48/year recurring price
-# STRIPE_FOUNDER_PROMO_ID = "promo_..."   # promotion code for the $3/mo founders' price
+# Test-mode IDs (MeetMouse Stripe sandbox). Swap for live IDs at launch.
+STRIPE_PRICE_MONTHLY = "price_1UmeJ8AUxui9t9jje171Ah83"      # $5/month recurring price
+STRIPE_PRICE_ANNUAL = "price_1UmeJ8AUxui9t9jjeezoD02h"       # $48/year recurring price
+STRIPE_FOUNDER_PROMO_ID = "promo_1UmeJlAUxui9t9jjzjK5QxuX"   # FOUNDERS: $2 off forever = $3/mo
 
 [[rules]]
 type = "Text"
