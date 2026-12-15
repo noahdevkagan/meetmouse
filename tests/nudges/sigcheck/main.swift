@@ -254,4 +254,61 @@ parseCheck(TrainingStore.canonicalType(for: "talk_time_imbalance") == .talkTime
 parseCheck(TrainingStore.parseFeedback("Great meeting, keep the energy up!").isEmpty,
            "notes naming no signal parse to nothing")
 
+// Delayed delivery: the remote reply belongs between two mic commits.
+do {
+    let context = PreCallContext()
+    let first = Utterance(t: 0, speaker: "You", text: "Who owns the project? When will it ship?")
+    let second = Utterance(t: 7, speaker: "You", text: "What does it cost?")
+    let late = Utterance(t: 4, speaker: "Them", text: "Our team ships next week.")
+    var engine = SignalEngine(context: context)
+    func fires(_ rows: [Utterance], _ time: Double, pending: Bool) -> Bool {
+        engine.evaluate(utterances: rows, elapsed: time, context: context,
+                        remoteSpeechPending: pending).contains { $0.type == .stackedQuestions }
+    }
+    parseCheck(!fires([first, second], 8, pending: true) && engine.turns.count == 1,
+               "uncommitted reply defers judgment but renders the mic turn")
+    parseCheck(!fires([first, late, second], 10, pending: false) && engine.turns.count == 3,
+               "out-of-order reply splits the apparent stack")
+    parseCheck(fires([first, second], 11, pending: false), "deferred check consumed no cooldown")
+    var prompt = SignalEngine(context: context)
+    let stack = Utterance(t: 0, speaker: "You", text: "Who owns it? When will it ship? What does it cost?")
+    let reply = Utterance(t: 6, speaker: "Them", text: "Our team owns it.")
+    _ = prompt.evaluate(utterances: [stack], elapsed: 5, context: context, remoteSpeechPending: true)
+    parseCheck(prompt.evaluate(utterances: [stack, reply], elapsed: 8, context: context,
+                               remoteSpeechPending: false).contains { $0.type == .stackedQuestions },
+               "a stack deferred while they answer still nudges once the answer commits")
+    parseCheck(TextAnalysis.questionCount("Looks good, right? You know? Okay? What about support?") == 1,
+               "listener checks are not stacked questions")
+    parseCheck(TextAnalysis.questionCount("Is the pricing okay? Did I get the date right? What do you know?") == 3
+               && TextAnalysis.questionCount("That works right? It's great, isn't it?") == 0,
+               "a tag word that closes a real question still counts; trailing tags do not")
+    func unanswered(_ ask: String, _ reply: String, pending: Bool = false) -> Bool {
+        var engine = SignalEngine(context: context)
+        let rows = [Utterance(t: 1, speaker: "Them", text: ask),
+                    Utterance(t: 5, speaker: "You", text: reply + " " + longAnswer)]
+        return engine.evaluate(utterances: rows, elapsed: 40, context: context,
+                               remoteSpeechPending: pending).contains { $0.type == .unansweredQuestion }
+    }
+    let ask = "When will the contract expire?"
+    parseCheck(!unanswered(ask, "Next Friday.") && !unanswered(ask, "The contract stays open.")
+               && !unanswered("Can you sign the renewal?", "Yes, absolutely.")
+               && !unanswered("So we're all aligned, right?", "Well."),
+               "direct, topical, dated replies and tags do not trigger unanswered")
+    parseCheck(unanswered("What's your budget for this quarter? Just roughly.", "Let me explain our process.")
+               && unanswered("When can your team start the migration?",
+                             "There's no simple answer, we may need to look at a few things."),
+               "a trailing sentence keeps the question; a buried no or modal may is not an answer")
+    parseCheck(unanswered(ask, "Let me explain our process.")
+               && !unanswered(ask, "Let me explain our process.", pending: true),
+               "long diversion triggers only after remote speech settles")
+    let cutoffs = [Utterance(t: 1, speaker: "Them", text: "But the"),
+                   Utterance(t: 2, speaker: "You", text: "Hold on."),
+                   Utterance(t: 5, speaker: "Them", text: "We need to"),
+                   Utterance(t: 6, speaker: "You", text: "First let's discuss next steps.")]
+    var cuts = SignalEngine(context: context)
+    for pending in [true, false] {
+        let hits = cuts.evaluate(utterances: cutoffs, elapsed: 10, context: context, remoteSpeechPending: pending)
+        parseCheck(hits.contains { $0.type == .interruption } == !pending, "interruption waits for remote speech (pending=\(pending))")
+    }
+}
 exit(fail ? 1 : 0)

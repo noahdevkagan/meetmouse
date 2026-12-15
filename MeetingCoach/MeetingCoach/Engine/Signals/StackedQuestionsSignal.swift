@@ -17,7 +17,10 @@ struct StackedQuestionsSignal: SignalMonitor {
 
     mutating func evaluate(_ input: SignalInput) -> Nudge? {
         guard input.elapsed - lastFired >= cooldown else { return nil }
-        guard let turn = input.turns.last, turn.isYou else { return nil }
+        // The stack may be checked just after the reply commits (turn-
+        // sensitive monitors wait while the far side is still talking), so
+        // look at the latest You turn when it is at most one turn back.
+        guard let turn = input.turns.suffix(2).last(where: \.isYou) else { return nil }
         guard !firedTurnIDs.contains(turn.id) else { return nil }
 
         let questionCount = TextAnalysis.questionCount(turn.text)

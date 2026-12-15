@@ -2762,3 +2762,23 @@ everywhere (a Team tab, one field per row), remember the selected Settings tab
 team page what to do when "Open in MeetMouse" does nothing. Opening Settings from the URL
 handler was left out: `showSettingsWindow:` is not dependable on macOS 14 and the handler has
 no SwiftUI environment.
+
+## 2026-12-14: Recovery and accuracy work from the app audit
+
+* Checkpoint a live transcript, including pending words, to a private Application Support
+  directory after speech starts and every 30 seconds thereafter. Atomic writes on a serial
+  queue keep the previous snapshot readable. A separate file lock protects calls in another
+  running copy of MeetMouse. Recovered transcripts appear in Meetings at launch and stay
+  private. The normal Quit path asks before stopping and saves synchronously. This protects
+  text without extending audio retention or putting live drafts in search, AI or team queues.
+* Delay question and interruption checks while the system channel is voiced or has pending
+  text. Other signals and the transcript keep updating. For corrective questions, ignore
+  listener checks and err toward silence when a long reply gives a direct answer, a concrete
+  detail or uses the question's subject. The demo now demonstrates an actual diversion.
+* Team cleanup listens to the transcript store's successful delete notification so both
+  screens behave alike. Persist the remote ID before removal and wait for any outstanding
+  upload first. The Worker accepts repeated deletes, so a missed response is safe to retry.
+* Start the AI request alongside offline diarization. Show early results as read-only drafts
+  and regenerate only if the displayed transcript changes. This may cost a second request
+  to the selected provider. The saved basic recap stays available until publication. After
+  the existing five-minute timeout, cancel a late pass to keep notes and speakers consistent.

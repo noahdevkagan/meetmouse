@@ -187,6 +187,16 @@ final class AudioCaptureManager: NSObject, @unchecked Sendable {
     /// utterance with no recent far-side audio is quiet NEAR speech (e.g. a
     /// phone call heard faintly across the desk), not leakage.
     private var lastLoudSystemAt = Date.distantPast
+
+    /// Check the actual recognition window on Parakeet. On SFSpeech use
+    /// audio energy to bridge the gap before the first partial appears.
+    private weak var remoteParakeet: ParakeetPipeline?
+    var remoteSpeechPending: Bool {
+        let (pipeline, recent) = micStateLock.withLock {
+            (remoteParakeet, Date().timeIntervalSince(lastLoudSystemAt) < 3.5)
+        }
+        return pipeline?.hasPendingSpeech ?? recent
+    }
     /// Also the Them pipeline's voice floor and the short-bleed gate's
     /// "far side voiced" test: one definition of "the far side spoke".
     private let sysLoudFloor: Float = 0.002
@@ -614,6 +624,9 @@ final class AudioCaptureManager: NSObject, @unchecked Sendable {
             let sf = RecognitionPipeline(speaker: speaker, recognizer: recognizer, sessionStart: startTime)
             sf.contextualHints = contextualHints
             pipe = sf
+        }
+        if speaker == "Them" {
+            micStateLock.withLock { remoteParakeet = pipe as? ParakeetPipeline }
         }
         pipe.onUtterance = { [weak self] u in self?.deliver(u) }
         pipe.onPartial = { [weak self] text in

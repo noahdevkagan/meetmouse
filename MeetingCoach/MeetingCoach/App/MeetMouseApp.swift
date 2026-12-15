@@ -8,7 +8,7 @@ struct MeetMouseApp: App {
     @State private var ollamaManager = OllamaManager()
     // Session + settings live at app scope so the menu bar scene and the
     // main window drive the same coaching session.
-    @State private var liveSession = LiveSessionViewModel()
+    private var liveSession: LiveSessionViewModel { appDelegate.liveSession }
     @State private var settings = SettingsViewModel()
     @State private var detection = MeetingDetectionService()
 
@@ -20,8 +20,7 @@ struct MeetMouseApp: App {
     // Menu-bar red dot while an update is pending. The badge model is the
     // updater's delegate, so it must exist before the controller does.
     @StateObject private var updateBadge: UpdateBadgeModel
-    // Only job: meetmouse://unlock?code=… links from the website.
-    @NSApplicationDelegateAdaptor(UnlockURLDelegate.self) private var unlockDelegate
+    @NSApplicationDelegateAdaptor(MeetMouseDelegate.self) private var appDelegate
     // Settings tab; a team code being accepted points it at Team.
     @AppStorage(TeamSpace.settingsTabKey) private var settingsTab = "ai"
 
@@ -55,7 +54,17 @@ struct MeetMouseApp: App {
         // Free tier: stamp the install date once; installs already in use
         // before the free tier (paid-only era) are unlocked for good.
         FreeTier.shared.bootstrap()
-        _ = TeamSpace.shared   // starts listening for finished notes (team sharing)
+        let team = TeamSpace.shared
+        let recovered = SessionCheckpoint.recover()
+        for file in recovered { team.keepPrivate(sessionURL: file) }
+        if !recovered.isEmpty {
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = recovered.count == 1 ? "Recovered an interrupted meeting" : "Recovered \(recovered.count) interrupted meetings"
+                alert.informativeText = "Look for “Recovered” in Meetings. The transcript ends at the last autosave. Recovered meetings stay private unless you share them."
+                alert.runModal()
+            }
+        }
 
         let badge = UpdateBadgeModel()
         _updateBadge = StateObject(wrappedValue: badge)
@@ -619,11 +628,31 @@ struct CheckForUpdatesView: View {
     }
 }
 
-// MARK: - Unlock links
+// MARK: - Session lifecycle and unlock links
 
-/// Receives meetmouse://unlock?code=… from meetmouse.com (/thanks, /appsumo,
-/// and the referral status page) and unlocks the free tier.
-final class UnlockURLDelegate: NSObject, NSApplicationDelegate {
+@MainActor
+final class MeetMouseDelegate: NSObject, NSApplicationDelegate {
+    let liveSession = LiveSessionViewModel()
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard liveSession.isLive, !liveSession.isDemo else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Stop and save this meeting before quitting?"
+        alert.informativeText = "MeetMouse is still listening. Quitting now saves the transcript and ends coaching. You can generate AI notes later from Meetings."
+        alert.addButton(withTitle: "Keep listening")
+        alert.addButton(withTitle: "Stop, save and quit")
+        guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        if liveSession.isLive { liveSession.stopLive() }
+        if !liveSession.utterances.isEmpty && liveSession.savedPath == nil {
+            let warning = NSAlert()
+            warning.messageText = "The meeting couldn’t be saved to your meetings folder."
+            warning.informativeText = liveSession.error ?? "Copy the transcript before quitting."
+            warning.runModal()
+            return .terminateCancel
+        }
+        return .terminateNow
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         MainActor.assumeIsolated {
             for url in urls where url.scheme == "meetmouse" {

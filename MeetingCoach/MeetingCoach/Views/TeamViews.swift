@@ -10,6 +10,10 @@ final class TeamSpace {
     private(set) var membership: TeamMembership?
     private let store: TeamStore
     private let service: TeamService
+    @ObservationIgnored private var uploads = Set<String>()
+    @ObservationIgnored private var removals = Set<String>()
+    /// The server rejected this Mac's key for a removal; shown in Settings.
+    private(set) var removalsRejected = false
 
     init(store: TeamStore = .standard, service: TeamService = TeamService()) {
         self.store = store
@@ -34,8 +38,18 @@ final class TeamSpace {
                 self?.keepPrivate(sessionURL: URL(fileURLWithPath: path))
             }
         }
-        // Holds that were running when the app last quit.
-        Task { @MainActor [weak self] in self?.resumeHolds() }
+        // Both the live recap and the library delete through TranscriptStore.
+        // Persist the removal synchronously before a subsequent Quit can win.
+        NotificationCenter.default.addObserver(
+            forName: TranscriptStore.didDeleteMeeting, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let url = note.object as? URL else { return }
+            MainActor.assumeIsolated { self?.meetingDeleted(url) }
+        }
+        Task { @MainActor [weak self] in
+            self?.resumeHolds()
+            self?.resumeRemovals()
+        }
     }
 
     /// Posted by the live session when a meeting is saved with the Private
@@ -47,7 +61,8 @@ final class TeamSpace {
     /// Finished notes wait `TeamMembership.shareHold` before they go to the
     /// team page; the meeting page shows the countdown with Keep private.
     func holdThenShare(sessionURL: URL) {
-        guard var current = membership,
+        guard FileManager.default.fileExists(atPath: sessionURL.path),
+              var current = membership,
               current.hold(sessionFile: sessionURL.lastPathComponent,
                            sessionDate: TranscriptSearch.sessionDate(for: sessionURL)) else { return }
         try? store.save(current)
@@ -183,11 +198,16 @@ final class TeamSpace {
                                     apiBaseURL: joined.apiBaseURL, pageBaseURL: joined.pageBaseURL,
                                     autoShare: known.autoShare,
                                     joinedAt: known.joinedAt ?? joined.joinedAt,
-                                    excluded: known.excluded)
+                                    excluded: known.excluded, pending: known.pending,
+                                    attemptedUploads: known.attemptedUploads,
+                                    pendingRemovals: known.pendingRemovals)
         }
         if let current = membership, current.teamID != joined.teamID { store.archive(current) }
         try store.save(joined)
         membership = joined
+        removalsRejected = false
+        resumeHolds()
+        resumeRemovals()
         FreeTier.shared.unlockViaTeam()
     }
 
@@ -200,11 +220,53 @@ final class TeamSpace {
         membership = nil
     }
 
-    /// A deleted meeting's team copy comes down with it (best effort): its
-    /// only "Remove from team page" control is on the meeting being deleted.
-    func meetingDeleted(_ sessionURL: URL) {
-        guard isShared(sessionURL) else { return }
-        Task { try? await self.unshare(sessionURL: sessionURL) }
+    private func meetingDeleted(_ sessionURL: URL) {
+        guard var current = membership else { return }
+        current.meetingDeleted(sessionURL.lastPathComponent)
+        guard current != membership else { return }
+        membership = current
+        do { try store.save(current) }
+        catch { mclog("[Team] Could not persist pending team removal") }
+        resumeRemovals()
+    }
+
+    /// A DELETE must follow any PUT already in flight, even if that PUT
+    /// times out. Keep its ID on disk until the server confirms removal.
+    private func resumeRemovals() {
+        guard let current = membership else { return }
+        for (file, id) in current.pendingRemovals ?? [:] {
+            guard !uploads.contains(id), removals.insert(id).inserted else { continue }
+            Task { [weak self, service] in
+                var delay = 60
+                while self?.membership?.teamID == current.teamID,
+                      self?.membership?.pendingRemovals?[file] == id {
+                    do {
+                        do {
+                            try await service.remove(noteID: id, as: current)
+                        } catch TeamError.notFound {
+                            // The team itself is gone (swept or deleted): nothing is left to remove.
+                        }
+                        guard let self, var latest = self.membership, latest.teamID == current.teamID,
+                              latest.pendingRemovals?[file] == id else { break }
+                        latest.removed(file, noteID: id)
+                        try self.store.save(latest)
+                        self.membership = latest
+                        break
+                    } catch TeamError.wrongLink {
+                        // Retrying can't fix a rejected key. Keep the removal on disk:
+                        // rejoining with a fresh invite resumes it.
+                        mclog("[Team] Team removal rejected (access key); waiting for a rejoin")
+                        self?.removalsRejected = true
+                        break
+                    } catch {
+                        mclog("[Team] Team removal pending, retrying in \(delay)s")
+                        try? await Task.sleep(for: .seconds(delay))
+                        delay = min(900, delay * 2)
+                    }
+                }
+                self?.removals.remove(id)
+            }
+        }
     }
 
     func isShared(_ sessionURL: URL) -> Bool {
@@ -214,13 +276,22 @@ final class TeamSpace {
     func share(_ note: SharedNotePayload, sessionURL: URL) async throws {
         guard var current = membership else { return }
         let file = sessionURL.lastPathComponent
+        guard FileManager.default.fileExists(atPath: sessionURL.path) else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let id = current.noteID(forSessionFile: file)
+        guard uploads.insert(id).inserted else { return }
+        defer {
+            uploads.remove(id)
+            resumeRemovals()
+        }
+        try current.beginUpload(file)
+        try store.save(current)
+        membership = current
         let noteID = try await service.share(note, sessionFile: file, as: current)
-        // The membership may have changed while the request was in flight.
-        guard membership?.teamID == current.teamID else { return }
-        current = membership ?? current
-        current.shared[file] = noteID
-        current.pending?[file] = nil
-        current.excluded?.removeAll { $0 == file }
+        guard let latest = membership, latest.teamID == current.teamID else { return }
+        current = latest
+        current.uploaded(file, noteID: noteID)
         try store.save(current)
         membership = current
     }
@@ -232,11 +303,7 @@ final class TeamSpace {
         try await service.remove(noteID: noteID, as: current)
         guard membership?.teamID == current.teamID else { return }
         current = membership ?? current
-        current.shared[file] = nil
-        // Taken down on purpose: automatic sharing must not put it back.
-        if !(current.excluded ?? []).contains(file) {
-            current.excluded = (current.excluded ?? []) + [file]
-        }
+        current.removed(file, noteID: noteID)
         try store.save(current)
         membership = current
     }
@@ -319,6 +386,12 @@ struct TeamSettingsSection: View {
         if let membership = team.membership {
             Section("Team") {
                 LabeledContent("Team") { Text(membership.teamName) }
+                if let count = membership.pendingRemovals?.count, count > 0 {
+                    Text(team.removalsRejected
+                         ? "The team page rejected this Mac’s access, so \(count) deleted meeting(s) are still there. Rejoin with a fresh invite link to remove them."
+                         : "Waiting to remove \(count) deleted meeting(s) from the team page. MeetMouse retries automatically while you’re on this team.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 LabeledContent("Sharing as") { Text(membership.memberName) }
                 Toggle("Share my meeting notes with the team automatically", isOn: Binding(
                     get: { team.membership?.sharesAutomatically ?? true },
