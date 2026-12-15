@@ -160,7 +160,8 @@ struct SignalEngine {
     }
 
     /// Run all monitors against current state. Returns any new nudges.
-    mutating func evaluate(utterances: [Utterance], elapsed: TimeInterval, context: PreCallContext) -> [Nudge] {
+    mutating func evaluate(utterances: [Utterance], elapsed: TimeInterval, context: PreCallContext,
+                           remoteSpeechPending: Bool = false) -> [Nudge] {
         // Update turns incrementally when the array only grew by appends;
         // rebuild on any other shape change (out-of-order insert, reload).
         let isAppendOnly = processedCount <= utterances.count
@@ -191,6 +192,16 @@ struct SignalEngine {
 
         var newNudges: [Nudge] = []
         for i in monitors.indices {
+            // A late remote turn can split a monologue or complete a
+            // supposed interruption. Defer before consuming any cooldowns.
+            if remoteSpeechPending {
+                switch monitors[i].nudgeType {
+                case .stackedQuestions, .unansweredQuestion, .interruption,
+                     .vagueAnswer, .questionLanded, .questionParked:
+                    continue
+                default: break
+                }
+            }
             if let nudge = monitors[i].evaluate(input) {
                 newNudges.append(nudge)
                 allNudges.append(nudge)

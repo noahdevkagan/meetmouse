@@ -473,7 +473,11 @@ struct LiveTimelineView: View {
                             }
                         }
                         // Review card
-                        if let review = liveSession.meetingReview {
+                        if let draft = liveSession.meetingReview, liveSession.isGeneratingSummary {
+                            Label("Draft · Checking speakers", systemImage: "person.wave.2")
+                                .font(.callout).foregroundStyle(.secondary)
+                            MeetingReviewView(review: draft)
+                        } else if let review = liveSession.meetingReview {
                             MeetingReviewView(review: review, recapText: recapText(review)) { id in
                                 liveSession.toggleActionItem(id)
                             }
@@ -2776,7 +2780,7 @@ struct LiveSection: View {
                             }
                             Divider()
                             Button("Delete meeting", role: .destructive) { liveSession.deleteSession() }
-                                .help("Deletes the local meeting. Shared links remain manageable from Meetings → Shared links.")
+                                .help("Deletes the meeting and removes its team copy. Shared links remain manageable from Meetings → Shared links.")
                         } label: {
                             Image(systemName: "ellipsis")
                         }

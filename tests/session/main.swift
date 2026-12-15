@@ -24,6 +24,68 @@ func runTests() async {
         try? FileManager.default.removeItem(at: scratch)
         UserDefaults.standard.removePersistentDomain(forName: ProcessInfo.processInfo.processName)
     }
+    LiveSessionViewModel.recoveryDirectory = scratch.appendingPathComponent("Recovery")
+    do {
+        let root = LiveSessionViewModel.recoveryDirectory
+        let destination = scratch.appendingPathComponent("Recovered")
+        let vm = LiveSessionViewModel()
+        vm.startLive(context: PreCallContext())
+        for _ in 0..<100 where vm.sessionStartDate == nil { await Task.yield() }
+        let capture = AudioCaptureManager.last
+        capture?.remoteSpeechPending = true
+        capture?.onUtterance?(Utterance(t: 0, speaker: "You", text: "Who owns it? What is the price?"))
+        capture?.onUtterance?(Utterance(t: 6, speaker: "You", text: "When do we ship?"))
+        check(!vm.nudges.contains { $0.type == .stackedQuestions }, "remote energy defers questions before first partial")
+        capture?.remoteSpeechPending = false
+        capture?.onPartialText?("Them", "The blue team")
+        capture?.onUtterance?(Utterance(t: 7, speaker: "You", text: "Tell me more."))
+        check(!vm.nudges.contains { $0.type == .stackedQuestions }, "partial keeps delayed reply pending")
+        vm.checkpointSession()
+        try? await Task.sleep(for: .milliseconds(100))
+        let drafts = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        let draft = drafts.first { $0.pathExtension == "draft" }
+        let body = draft.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+        check(body.contains("Who owns it?") && body.contains("The blue team") && vm.savedPath == nil,
+              "checkpoint includes committed and partial text without publishing")
+        check(SessionCheckpoint.recover(in: root, to: destination).isEmpty, "checkpoint of another live process stays locked")
+        let orphan = root.appendingPathComponent("2026-12-12T10-10_recovered-example.draft")
+        try? draft.map { try FileManager.default.copyItem(at: $0, to: orphan) }
+        let recovered = SessionCheckpoint.recover(in: root, to: destination)
+        check(recovered.count == 1 && recovered.first.flatMap { TranscriptStore.metadataByParsing($0) }?.title?.contains("Recovered") == true
+              && SessionCheckpoint.recover(in: root, to: destination).isEmpty, "orphan checkpoint recovers once into library")
+        capture?.onUtterance?(Utterance(t: 3, speaker: "Them", text: "The blue team owns it."))
+        capture?.onPartialText?("Them", "")
+        vm.checkpointSession()
+        vm.stopLive()
+        check(vm.savedPath != nil && SessionCheckpoint.recover(in: root, to: destination).isEmpty,
+              "Stop drains pending checkpoint and removes it")
+        vm.deleteSession()
+    }
+    do {
+        // A regular file in place of a directory makes final saving fail
+        // independently of the permissions of the account running the test.
+        let unavailable = scratch.appendingPathComponent("unavailable")
+        try? "occupied".write(to: unavailable, atomically: true, encoding: .utf8)
+        AppSupport.setSessionsDir(unavailable)
+        defer { AppSupport.setSessionsDir(scratch) }
+        let vm = LiveSessionViewModel()
+        for delete in [true, false] {
+            vm.startLive(context: PreCallContext())
+            for _ in 0..<100 where vm.sessionStartDate == nil { await Task.yield() }
+            AudioCaptureManager.last?.onUtterance?(Utterance(t: 1, speaker: "You", text: "Fallback transcript"))
+            vm.stopLive()
+            check(vm.savedPath == nil && vm.error?.contains("local backup") == true,
+                  "failed final write never reports a saved path")
+            if delete { vm.deleteSession() }
+            else { vm.startLive(context: PreCallContext()); vm.stopLive() }
+            let restored = SessionCheckpoint.recover(in: LiveSessionViewModel.recoveryDirectory, to: scratch)
+            check(restored.count == (delete ? 0 : 1), delete
+                  ? "deleting an unsaved call discards the backup"
+                  : "unavailable meeting folder retains a recoverable transcript")
+            for file in restored { try? TranscriptStore.deleteMeeting(at: file) }
+        }
+    }
+    await teamDeletionChecks(scratch: scratch)
     await visualSpeakerChecks(scratch: scratch)
 
     do {
@@ -2531,7 +2593,12 @@ func runTests() async {
     do {
         resetSeams()
         var prompt = ""
-        LiveSessionViewModel.completeReview = { _, _, user in prompt = user; return "SUMMARY:\nFinal pass notes." }
+        var attempts = 0
+        LiveSessionViewModel.completeReview = { _, _, user in
+            attempts += 1
+            prompt = user
+            return attempts == 1 ? "SUMMARY:\nDraft before relabel." : "SUMMARY:\nFinal pass notes."
+        }
         let settings = liveSettings()
         settings.semanticCoachEnabled = false
         let vm = LiveSessionViewModel()
@@ -2554,9 +2621,12 @@ func runTests() async {
                 SpeakerSegment(speaker: "Them 1", start: 5.6, end: 10.4),
                 SpeakerSegment(speaker: "Jonas", start: 10.6, end: 15.5),
             ])]
-            capture.finalPassDelay = .milliseconds(60)
+            capture.finalPassDelay = .milliseconds(250)
             vm.stopLive()
-            check(vm.isGeneratingSummary && prompt.isEmpty, "notes wait for the final speaker pass")
+            try? await Task.sleep(for: .milliseconds(100))
+            let firstSave = vm.savedPath.flatMap { try? String(contentsOfFile: $0, encoding: .utf8) } ?? ""
+            check(vm.isGeneratingSummary && attempts == 1 && vm.meetingReview?.summary.contains("Draft before relabel") == true
+                  && !firstSave.contains("Draft before relabel"), "notes draft visible during speaker pass but absent from saved file")
             try? await Task.sleep(for: .milliseconds(400))
             check(vm.utterances.map(\.speaker) == ["Jonas", "Them 1", "Jonas"],
                   "final pass relabels the transcript (a reused slot label is not the renamed voice)",
@@ -2570,10 +2640,34 @@ func runTests() async {
             check(prompt.contains("Them 1: I will send the contract on Friday.")
                   && !vm.isGeneratingSummary && vm.meetingReview != nil,
                   "notes are written from the final speakers", prompt)
+            check(attempts == 2 && saved.contains("Final pass notes.") && !saved.contains("Draft before relabel"),
+                  "changed speaker labels replace draft before publishing")
             check(vm.nudges.isEmpty || !vm.isLive, "no nudge fires from a relabel after Stop")
         } else {
             check(false, "capture manager wired (final pass)")
         }
+        vm.deleteSession()
+    }
+
+    do {
+        resetSeams()
+        var attempts = 0
+        LiveSessionViewModel.completeReview = { _, _, _ in
+            attempts += 1
+            return "SUMMARY:\nUnchanged speakers."
+        }
+        let settings = liveSettings()
+        settings.semanticCoachEnabled = false
+        let vm = LiveSessionViewModel()
+        let engine = OllamaManager()
+        vm.startLive(context: PreCallContext(), settings: settings, ollamaManager: engine)
+        try? await Task.sleep(for: .milliseconds(100))
+        AudioCaptureManager.last?.onUtterance?(Utterance(t: 1, speaker: "You", text: "Ship the update Tuesday."))
+        AudioCaptureManager.last?.finalPassDelay = .milliseconds(150)
+        vm.stopLive()
+        try? await Task.sleep(for: .milliseconds(350))
+        check(attempts == 1 && !vm.isGeneratingSummary && vm.meetingReview?.summary.contains("Unchanged speakers") == true,
+              "unchanged speakers reuse one AI draft")
         vm.deleteSession()
     }
 

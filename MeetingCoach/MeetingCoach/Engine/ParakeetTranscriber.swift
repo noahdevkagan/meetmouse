@@ -289,6 +289,12 @@ final class ParakeetPipeline: TranscriptionPipeline, @unchecked Sendable {
         lock.unlock()
     }
 
+    /// An unfinished sentence can stay open for three silence windows.
+    /// inFlight covers final inference after the waveform has been drained.
+    var hasPendingSpeech: Bool {
+        withLock { running && (chunkStartedAt != nil || inFlight > 0) }
+    }
+
     private var isRunning: Bool {
         withLock { running }
     }
@@ -517,7 +523,9 @@ final class ParakeetPipeline: TranscriptionPipeline, @unchecked Sendable {
 
         let priorPartial = lastPartial
         lastPartial = ""
-        onPartial?("")
+        // Keep the partial visible (and recoverable at Stop) until final
+        // inference finishes. Its presence also defers turn-sensitive nudges.
+        defer { onPartial?("") }
 
         // Voice must have been detected: a forced flush of pre-roll silence
         // makes Parakeet hallucinate short filler words ("Okay.").

@@ -7,6 +7,14 @@ to commit subjects since the previous tag.
 
 Keep bullets short and user-facing — what changed for *them*, not how.
 
+## Unreleased
+
+- If MeetMouse quits unexpectedly or your Mac shuts down mid-call, the transcript is backed up every 30 seconds and shows up in Meetings as "Recovered" the next time you open the app. Recovered meetings stay private unless you share them.
+- Quitting during a call now asks first: keep listening, or stop, save and quit.
+- Fewer wrong question nudges: "…, right?" and "you know?" no longer count as questions, a reply that answers directly or stays on topic isn't flagged as unanswered, and nudges wait until the other side has finished talking.
+- Deleting a meeting removes its copy from your team page, from the meeting page or the post-call screen, and MeetMouse keeps retrying if you're offline.
+- Meeting notes start while speakers are still being checked after the call, so a draft appears sooner; the final notes use the checked speaker names.
+
 ## 0.40.0 — 2026-12-03
 
 - Calls on your Mac's speakers: MeetMouse now keeps the other side's voice out of your microphone before it transcribes, instead of trying to spot the copied words afterwards. Fewer of their sentences show up under "You", and your own words are no longer transcribed out of two voices at once. If both of you talk at the same moment with the speakers turned up, some of your words in that moment can be missed. Headphones are unaffected.
