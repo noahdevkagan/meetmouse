@@ -7,7 +7,7 @@ to commit subjects since the previous tag.
 
 Keep bullets short and user-facing — what changed for *them*, not how.
 
-## Unreleased
+## 0.41.0 — 2026-12-15
 
 - If MeetMouse quits unexpectedly or your Mac shuts down mid-call, the transcript is backed up every 30 seconds and shows up in Meetings as "Recovered" the next time you open the app. Recovered meetings stay private unless you share them.
 - Quitting during a call now asks first: keep listening, or stop, save and quit.
