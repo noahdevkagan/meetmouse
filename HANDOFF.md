@@ -5,6 +5,30 @@ Auto-injected into every Claude session in this repo (SessionStart hook in
 Keep it short: current state, outstanding work, and the prompt to start from.
 The durable "why" behind choices goes in `decisions.md`, not here.
 
+## Current state (2026-12-11): Mouse+Rhino Sync PR 3, web app (branch sync-web, draft, base sync-meetmouse)
+
+app.meetmouse.com (own origin; meetmouse.com/app 301s there): sign in by email code
+(host-only HttpOnly cookie), unlock by one-time Mac pairing link/QR or recovery key, meetings
+list newest first, client-side search, meeting page, copy/download markdown, paywall (trial
+wording only if `trial_available`) + 30-day lapsed read banner. Read-only.
+
+- Review fixes (Dec 11): single in-flight load + generation counter (row click / Lock
+  mid-load), #pair= in an unlocked tab re-verifies, Imported Notes + unknown sections,
+  one-time pairing (`/api/sync/pairings`, migration 0006 `sync_pairings`), app origin,
+  `lapsed_at` (0006), sign-in try/catch, recovery form/lock button visibility, portal +
+  checkout return to the app with /api/me retry.
+- Worker: index.js `serveApp` + `APP_HOST_ROUTES`; wrangler `app.meetmouse.com`
+  custom_domain + `APP_BASE_URL`; sync.js pairing endpoints; accounts.js `isAppHost`.
+- Mac: Settings → Sync "Open on the web" / QR each make a fresh pairing
+  (`SyncManager.makeWebPairingURL`, `SyncCrypto.sealPairing`, vector in tests/sync).
+- Tests: `npm test` (83), tests/sync/run.sh, xcodebuild OK, e2e-app.mjs passes (mid-load
+  click, Lock mid-load, pairing reuse, paywall both ways; screenshots in web-share/screenshots/).
+- Noah before deploy: no existing DNS record for app.meetmouse.com (deploy creates it),
+  apply migration 0006, Stripe needs nothing new (return URLs are per-session).
+- Untested: real deploy of the custom domain, production cookies, real Stripe return,
+  a real phone scanning the QR, Safari/iOS IndexedDB CryptoKey storage.
+- Next: PR 4 Rhino sync, PR 5 Teams.
+
 ## Current state (2026-12-11): Mouse+Rhino Sync PR 2, MeetMouse sync (branch sync-meetmouse, draft, base sync-accounts)
 
 Spec: https://claude.ai/artifact/VE1xvACFPrXFNuRhxDUY9U. Stacked on PR 1 (#95). Not deployed.

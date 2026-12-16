@@ -2827,3 +2827,51 @@ no SwiftUI environment.
   only changed files are read and hashed every 5 minutes.
 - **Sync Keychain items are AfterFirstUnlockThisDeviceOnly**, so uploads continue while the
   screen is locked; never synchronizable.
+- **Sync web app lives on its own origin, app.meetmouse.com** (PR 3 review, Dec 11; reverses
+  the earlier "meetmouse.com/app" call, Noah's decision). meetmouse.com also serves the share
+  pages (/p/, /t/), which render user content; one XSS there, on the same origin, could read
+  the web app's IndexedDB (the items key, usable even though non-extractable) and ride its
+  session cookie. On its own origin neither is reachable. The session cookie is host-only on
+  app.meetmouse.com and ignored on meetmouse.com (`cookie: true` verify is refused there);
+  app.meetmouse.com answers only the page, its assets and /api/auth|me|billing|sync,
+  /auth/*, /billing/* (404 otherwise); meetmouse.com/app 301s there (the fragment survives).
+  Web sign-in links and web Checkout/portal returns use APP_BASE_URL. Declared in
+  wrangler.toml as a Custom Domain (Cloudflare creates DNS + cert on deploy). The Macs keep
+  calling meetmouse.com/api/*.
+- **The browser holds only the items key, never the account or recovery key.** It can decrypt
+  items but can't open the envelope or derive item IDs, so a stolen browser profile can't
+  re-key anything. Imported non-extractable into IndexedDB; Lock/Sign out delete it.
+- **Mac → browser pairing is one-time** (PR 3 review, Dec 11; replaces "the items key in
+  the fragment"). The old link kept the permanent items key in browser history and history
+  sync for good. Now the Mac seals the items key under a fresh 32-byte secret
+  (HKDF "meetmouse-sync-pairing-v1", AES-GCM, vector in tests/sync + test/app.test.mjs),
+  parks it at `POST /api/sync/pairings`, and the link/QR is
+  `app.meetmouse.com/#pair=<id>.<secret>`. `GET /api/sync/pairings/<id>` hands the sealed bytes
+  out once, to the same account, within 10 minutes (max 10 open per account, swept daily).
+  The server alone can't open them; the secret alone opens nothing once used. A new pairing
+  in an already-unlocked tab drops the old key and checks the new one against the account.
+- **Lapse time comes from the move out of active/trialing/past_due, stored as
+  `subscriptions.lapsed_at`** (migration 0006), not `updated_at`, which any later webhook
+  (metadata, a late cancel note) moved, extending the 30-day read window. Old rows fall back
+  to period end + grace. `incomplete`/`incomplete_expired` (never paid) get no read window.
+- **The paywall offers the trial only when `/api/me.trial_available`** (no subscription ever
+  on the account), matching Checkout, which gives one trial per account.
+- **Web sign-in returns an HttpOnly cookie (`cookie: true` on verify), refused cross-origin**
+  so script on the page never sees the session token and another site can't log a visitor
+  into the attacker's account (login CSRF).
+
+## 2026-12-11 — Sync: no envelope = wait, never create (Rhino port review)
+
+- **A missing envelope mid-sync stops Sync; it never creates one.** A 404 from
+  `/api/sync/key` is usually another Mac's Start over between its DELETE and its PUT. The old
+  `keyStillCurrent` called `continueSetup`, which made a new envelope + recovery key, so the
+  Mac that started over got a 409 and was asked for a key it never saw. Now `SyncKeyCheck`
+  (SyncCore) decides: `.missing` → stage `.resetElsewhere` + persisted `syncResetElsewhere`;
+  `.replaced` → straight to `.enterRecoveryKey`. While the flag is set, `continueSetup` with
+  no envelope shows `.resetElsewhere` instead of creating one; only "Set up again from this
+  Mac…" (with a confirm), Start over here, a new envelope appearing, or signing in with a
+  different email clears it. Same fix as Rhino 4c6e381.
+- **In-flight upload/delete ledger race not ported.** Here a delete that arrives during a
+  first upload is lost from the queue, but the next scan queues a delete for any tracked file
+  gone from disk, so it self-heals within one pass. Rhino needed the `uploading` marker
+  because its scan can't tell a delete from retention.
