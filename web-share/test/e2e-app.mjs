@@ -1,7 +1,8 @@
 // Browser check of the Sync web app (app.meetmouse.com; here localhost) in a
 // real Chromium: sign in by email code → unlock with the recovery key →
 // meeting list → search → open a meeting; a row opened mid-load; Lock
-// mid-load; then a fresh tab opened from a Mac's one-time pairing link
+// mid-load; the Team tab (a team space synced as a sealed "team" item,
+// its notes opened with the team key); then a fresh tab opened from a Mac's one-time pairing link
 // (#pair=<id>.<secret>), the same link again, and a second pairing in an
 // already-unlocked tab; and the paywall with and without a trial.
 // The Worker runs behind a local node server (same code as wrangler dev,
@@ -15,6 +16,7 @@ import { mkdirSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { loadWorker, makeEnv } from "./harness.mjs";
+import { accessToken, createBody, noteID, seal as teamSeal } from "./team-client.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
@@ -129,6 +131,44 @@ for (const meeting of MEETINGS) {
   const payload = JSON.stringify({ schemaVersion: 1, kind: "meeting", fileName: IMPORTED[0], markdown: IMPORTED[1], startedAt: IMPORTED[2] });
   assert.equal((await api(`/api/sync/items/meetmouse/${id}`, { method: "PUT", token: mac, raw: seal(id, payload) })).status, 201);
 }
+// A team space made from this Sync account, with notes teammates shared
+// (made-up), and the membership synced as a "team" item like the Mac does.
+const TEAM_ID = "EXAMPLEteamSpace000001";
+const TEAM_SECRET = Buffer.alloc(32, 42);
+assert.equal((await api("/api/sync/teams", { method: "POST", token: mac, body: createBody(TEAM_SECRET, TEAM_ID, "Example Co") })).status, 201);
+const TEAM_NOTES = [
+  ["Alex", "Launch planning", "2026-11-18T15:00:00Z", 45, "Pick the launch week and owners.",
+    [["Timeline", ["Launch the week of Dec 7", "Freeze copy on Dec 1"]], ["Owners", ["Alex runs the checklist", "Jordan writes the post"]]],
+    [["Draft the launch post", false], ["Book the demo slot", true]]],
+  ["Sam", "Customer call: onboarding", "2026-11-20T17:30:00Z", 30, "A customer found the setup steps too long.",
+    [["Feedback", ["Wants fewer steps before the first meeting", "Liked the weekly digest"]]],
+    [["Cut setup to two screens", false]]],
+  ["Jordan", "Design review: team tab", "2026-11-24T10:00:00Z", 25, "Agreed on a simple list with search.",
+    [["Decisions", ["Newest first", "Invite link next to the team name"]]], []],
+];
+for (const [author, title, date, minutes, summary, sections, steps] of TEAM_NOTES) {
+  const id = noteID(TEAM_SECRET, author, `${title}.md`);
+  const payload = { schemaVersion: 1, author, note: {
+    schemaVersion: 1, title, meetingDate: date, durationMinutes: minutes, summary,
+    sections: sections.map(([heading, bullets]) => ({ heading, bullets })),
+    nextSteps: steps.map(([text, isDone]) => ({ text, isDone })),
+  } };
+  const put = await fetch(`${origin}/api/teams/${TEAM_ID}/notes/${id}`, {
+    method: "PUT", headers: { Authorization: `Bearer ${accessToken(TEAM_SECRET)}`, "Content-Type": "application/json" },
+    body: JSON.stringify(teamSeal(TEAM_SECRET, TEAM_ID, id, payload)),
+  });
+  assert.equal(put.status, 201, `team note ${title}`);
+}
+{
+  const id = itemID(`team:${TEAM_ID}`);
+  const payload = JSON.stringify({
+    schemaVersion: 1, kind: "team", teamID: TEAM_ID, secret: TEAM_SECRET.toString("base64url"),
+    teamName: "Example Co", memberName: "Pat", memberID: "member-pat", pageBaseURL: "https://meetmouse.com/t",
+    apiBaseURL: "https://meetmouse.com/api/teams",
+  });
+  assert.equal((await api(`/api/sync/items/meetmouse/${id}`, { method: "PUT", token: mac, raw: seal(id, payload) })).status, 201);
+}
+
 /// A fresh one-time pairing link, made the way the Mac makes it.
 async function pairingLink(itemsKey = ITEMS_KEY) {
   const secret = randomBytes(32);
@@ -193,6 +233,36 @@ try {
   assert.deepEqual(titles, ["Imported: roadmap chat", "Design critique: settings", "Onboarding review with Sam", "Weekly product sync"]);
   assert.match(await page.textContent("#meetings li:nth-child(2) .meeting-meta"), /1 h 3 min/);
   await page.screenshot({ path: `${shots}list-1440.png`, fullPage: true });
+
+  // Team tab: the synced team item opens the team's notes.
+  assert.equal(await page.isVisible("#tabs"), true);
+  await page.click("#tabTeam");
+  await page.waitForSelector("#teamNotes li:nth-child(3)");
+  assert.equal(new URL(page.url()).hash, "#team");
+  assert.equal(await page.textContent("#teamName"), "Example Co");
+  const teamTitles = await page.$$eval("#teamNotes .meeting-title", nodes => nodes.map(node => node.textContent));
+  assert.deepEqual(teamTitles, ["Design review: team tab", "Customer call: onboarding", "Launch planning"]);
+  assert.match(await page.textContent("#teamNotes li:nth-child(2) .meeting-meta"), /^Sam · .*30 min$/);
+  assert.equal(await page.isVisible("#teamEmpty"), false);
+  await page.screenshot({ path: `${shots}team-1440.png`, fullPage: true });
+  await page.fill("#teamSearch", "checklist");
+  await page.waitForFunction(() => document.querySelectorAll("#teamNotes li").length === 1);
+  await page.fill("#teamSearch", "");
+  await page.click("#teamNotes li:nth-child(3) a");
+  await page.waitForSelector("#teamNote:not([hidden])");
+  assert.equal(await page.textContent("#teamNoteTitle"), "Launch planning");
+  assert.deepEqual(await page.$$eval("#teamNoteSections h2", nodes => nodes.map(node => node.textContent)),
+    ["Summary", "Notes", "Next steps"]);
+  assert.match(await page.textContent("#teamNoteSections"), /Jordan writes the post/);
+  await page.screenshot({ path: `${shots}team-note-1440.png`, fullPage: true });
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.click("#teamBack");
+  await page.waitForSelector("#team:not([hidden])");
+  await page.click("#inviteButton");
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()),
+    `https://meetmouse.com/t/${TEAM_ID}#${TEAM_SECRET.toString("base64url")}`);
+  await page.click("#tabMeetings");
+  await page.waitForSelector("#list:not([hidden])");
 
   await page.fill("#searchInput", "welcome timing");
   await page.waitForFunction(() => document.querySelectorAll("#meetings li").length === 1);
@@ -262,6 +332,14 @@ try {
   await mobile.waitForSelector("#meeting:not([hidden])");
   assert.ok(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   await mobile.screenshot({ path: `${shots}meeting-390.png`, fullPage: true });
+  await mobile.evaluate(() => { location.hash = "#team"; });
+  await mobile.waitForSelector("#teamNotes li:nth-child(3)");
+  assert.ok(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "team at 390");
+  await mobile.screenshot({ path: `${shots}team-390.png`, fullPage: true });
+  await mobile.click("#teamNotes li:nth-child(1) a");
+  await mobile.waitForSelector("#teamNote:not([hidden])");
+  assert.ok(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "team note at 390");
+  await mobile.screenshot({ path: `${shots}team-note-390.png`, fullPage: true });
 
   // A pairing link for a different key, opened in this already-unlocked tab:
   // the old key is dropped and the new one is checked (and refused).

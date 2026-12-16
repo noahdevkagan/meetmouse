@@ -75,6 +75,11 @@
       <p class="fine">The key stays in this browser and never reaches our server. Lock or sign out to remove it.</p>
     </section>
 
+    <nav id="tabs" class="tabs" aria-label="Sections" hidden>
+      <a id="tabMeetings" href="#" class="tab">Meetings</a>
+      <a id="tabTeam" href="#team" class="tab">Team</a>
+    </nav>
+
     <section id="list" hidden>
       <div class="list-head">
         <h1>Meetings</h1>
@@ -84,6 +89,48 @@
       <p id="listStatus" class="status" role="status" aria-live="polite"></p>
       <ul id="meetings" class="meetings"></ul>
     </section>
+
+    <section id="team" hidden>
+      <div class="list-head">
+        <h1 id="teamName">Team</h1>
+        <label for="teamSearch" class="visually-hidden">Search team notes</label>
+        <input id="teamSearch" type="search" placeholder="Search your team's notes" autocomplete="off">
+      </div>
+      <div id="teamBar" class="team-bar" hidden>
+        <label for="teamPicker" class="visually-hidden">Team</label>
+        <select id="teamPicker" hidden></select>
+        <span id="teamMeta" class="muted"></span>
+        <button id="inviteButton" class="pill" type="button">Copy invite link</button>
+      </div>
+      <p id="teamStatus" class="status" role="status" aria-live="polite"></p>
+      <div id="teamEmpty" class="card empty" hidden>
+        <h2>No team space yet</h2>
+        <p>A team is Sync accounts sharing one space. Notes from everyone's meetings land here, encrypted so only the team can read them.</p>
+        <ol class="steps">
+          <li>In MeetMouse on your Mac, open <strong>Settings → Team</strong>.</li>
+          <li>Click <strong>Create team</strong>, or paste a teammate's invite link under <strong>Join a team</strong>.</li>
+          <li>Come back here. Your team shows up once your Mac syncs.</li>
+        </ol>
+        <p class="fine">Each teammate needs Sync to see the team on the web. The Mac app's Team tab works either way.</p>
+      </div>
+      <ul id="teamNotes" class="meetings"></ul>
+      <button id="teamMore" class="secondary more" type="button" hidden>Load older notes</button>
+    </section>
+
+    <article id="teamNote" class="card note" hidden>
+      <header class="hero">
+        <div class="hero-row">
+          <a id="teamBack" class="back" href="#team">← Team notes</a>
+          <div class="tools">
+            <button id="teamCopy" class="pill" type="button">Copy notes</button>
+          </div>
+        </div>
+        <h1 id="teamNoteTitle"></h1>
+        <p id="teamNoteMeta" class="meta"></p>
+        <p id="teamNoteStatus" class="status" role="status" aria-live="polite"></p>
+      </header>
+      <div id="teamNoteSections" class="sections"></div>
+    </article>
 
     <article id="meeting" class="card note" hidden>
       <header class="hero">

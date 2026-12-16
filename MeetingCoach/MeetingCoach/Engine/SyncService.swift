@@ -166,6 +166,26 @@ struct SyncService: Sendable {
         return try JSONDecoder().decode(ChangesPage.self, from: data)
     }
 
+    // MARK: Team spaces (Teams are part of Sync)
+
+    /// Where `TeamService.create` posts a team made from this account.
+    func teamCreate(token: String) -> TeamService.SyncCreate {
+        TeamService.SyncCreate(url: URL(string: "api/sync/teams", relativeTo: baseURL)!.absoluteURL,
+                               sessionToken: token)
+    }
+
+    /// One free year of Sync for a member of a team from before Sync: when
+    /// it ends, or the server's reason it won't (not an eligible team, seats
+    /// used up, the year already used). Signed out throws `signedOut`.
+    func claimTeamYear(teamID: String, teamAccessToken: String, token: String) async throws -> TeamClaimReply.Outcome {
+        var request = request("api/sync/teams/\(teamID)/claim", method: "POST", token: token)
+        request.setValue(teamAccessToken, forHTTPHeaderField: "X-Team-Access")
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 401 { throw Failure.signedOut }
+        return TeamClaimReply.parse(status: status, body: data)
+    }
+
     // MARK: Plumbing
 
     private func request(_ path: String, method: String, token: String?) -> URLRequest {
