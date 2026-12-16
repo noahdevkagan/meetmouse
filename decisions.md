@@ -2782,3 +2782,48 @@ no SwiftUI environment.
   applies that, rather than trusting payload order.
 - **Sign-in email is SendFox transactional.** Our own product, Idempotency-Key = login token
   id; Resend dropped (never configured, nothing to keep).
+
+## 2026-12-11: Mouse+Rhino Sync PR 2 (MeetMouse sync)
+
+- **AES-GCM + HMAC/HKDF, not ChaCha20.** The web app (PR 3) must open items with WebCrypto,
+  which has AES-GCM and HKDF but no ChaCha20-Poly1305. Format and vectors: header of
+  `Models/SyncCore.swift`, `tests/sync`, `web-share/test/sync.test.mjs`.
+- **Item ids are an HMAC of the file name** (16 bytes, base64url): stable across Macs, so the
+  same meeting is one item, and the server learns nothing from them. AAD binds app + id so a
+  blob can't be moved to another item.
+- **Recovery key = 20 random bytes in Crockford base32** (8 groups of 4), wrapping the account
+  key via HKDF-SHA256 with a random salt. The envelope is create-once on the server: a second
+  Mac must ask for the recovery key instead of silently making a second key. Lost key → Start
+  over (server wipes envelope + items; local files untouched).
+- **Restore writes the original markdown verbatim, not via `GranolaImporter.write`.** That
+  writer rebuilds a file from notes + transcript and would drop the AI review and coaching.
+  Dedupe instead: same file name, or the same `**Imported-From:**` marker
+  (`existingImportMarkers`), means already here. `TranscriptStore.record` indexes it.
+- **Uploads follow content hashes, not just "meeting ended".** A scan every 5 minutes (and on
+  notesReady) queues any session whose markdown/chat hash changed, which covers backfill,
+  notes generated later and edits. The queue backs off 30 s doubling to 6 h and never gives
+  up.
+- **Restore never overwrites or deletes local files.** Last write wins on the server; local
+  data is the user's and stays put. Remote tombstones are ignored on other Macs: deleting a
+  meeting on one Mac removes it from the server, not from other Macs' disks. Confirmed after
+  review (Dec 11, decided for Noah, two-way): a sync bug or a mistaken delete can never wipe
+  meetings off a second Mac.
+- **Private-switch meetings don't sync** (review follow-up, Dec 11, decided for Noah,
+  two-way; reverses "Private meetings DO sync"). A meeting the team Private switch or Keep
+  private marked (`TeamSpace.isPrivate`) is never uploaded or backfilled, and one made private
+  after it synced is deleted from the server on the next scan. "Private" should mean it stays
+  on this Mac; Settings → Sync says so.
+- **The Keychain key carries the fingerprint of its envelope** (`syncKeyFingerprint`). On
+  setup and before every sync pass the Mac compares it with the server's envelope; a mismatch
+  (Start over on another Mac, or another account) drops the key and ledger and asks for the
+  recovery key, instead of sealing meetings nobody else can open. One extra GET per pass.
+- **The unconfirmed recovery key stays in Keychain until "I saved it"**, so quitting before
+  Done shows the same key again rather than turning Sync on with a key nobody wrote down. Same
+  device-only protection as the account key it unwraps, so nothing is weakened.
+- **R2 objects are one per write, keyed by the write's seq**, and D1 writes are conditional on
+  the version read (409 on a lost race, the app retries). A PUT and a DELETE racing can no
+  longer leave a live row with no bytes, and no two writes share an object.
+- **Scans skip files whose .md and chat size+date are unchanged** (stored in the ledger);
+  only changed files are read and hashed every 5 minutes.
+- **Sync Keychain items are AfterFirstUnlockThisDeviceOnly**, so uploads continue while the
+  screen is locked; never synchronizable.
