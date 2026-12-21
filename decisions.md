@@ -2782,3 +2782,19 @@ no SwiftUI environment.
   and regenerate only if the displayed transcript changes. This may cost a second request
   to the selected provider. The saved basic recap stays available until publication. After
   the existing five-minute timeout, cancel a late pass to keep notes and speakers consistent.
+
+
+## 2026-12-21: Last words at Stop, and evidence for freezes
+
+* Stop still saves synchronously, with the on-screen previews, so nothing depends on the
+  recognizer finishing. The pipelines' final flush then replaces those preview rows by id and
+  rewrites the file; the notes and the speaker pass wait for it, at most 5 s. Rejected: making
+  Stop wait before the first save (a stuck recognizer would then cost the whole meeting).
+  Preview rows are exempt from echo cleanup and speaker splitting until replaced, because both
+  give rows new ids. A row edited after Stop keeps the user's version.
+* The mid-call freeze reported on 0.39.0 has no known cause, so nothing here claims to fix it.
+  `HangMonitor` runs `/usr/bin/sample` on our own process when the main thread is silent for
+  4 s. Kept in ~/Library/Logs/MeetMouse, stack frames only, never sent: it follows the
+  no-telemetry rule, and the user decides whether to mail it.
+* Correction: Parakeet can take custom vocabulary. FluidAudio 0.15.5, the version in use, has a
+  CTC rescorer for it. "Parakeet takes no vocabulary" in earlier entries is wrong. Not built yet.

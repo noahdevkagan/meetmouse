@@ -170,4 +170,28 @@ check(custom.normalize("ROLLWORKS demo") == "Rollworks demo",
 check(custom.normalize("mostly u g c content") == "mostly UGC content",
       "defaults survive a custom list")
 
+// MARK: - Hang detection
+
+var hang = HangDetector(threshold: 4)
+check(hang.check(now: 10, pingedAt: 9) == .none, "a late answer is not a hang yet")
+check(hang.check(now: 13, pingedAt: 9) == .hung, "no answer for the threshold is a hang")
+check(hang.check(now: 20, pingedAt: 9) == .none, "one stall is reported once")
+check(hang.check(now: 21, pingedAt: nil) == .recovered(after: 12), "recovery reports the stall's length")
+check(hang.check(now: 22, pingedAt: nil) == .none, "and only once")
+check(hang.check(now: 40, pingedAt: 35) == .hung, "a second stall is reported again")
+
+// The real thing: block this process's main thread and see a report appear.
+do {
+    let before = Set(HangMonitor.reports())
+    HangMonitor.shared.start()
+    RunLoop.main.run(until: Date().addingTimeInterval(6))
+    Thread.sleep(forTimeInterval: 12)
+    RunLoop.main.run(until: Date().addingTimeInterval(4))
+    let new = HangMonitor.reports().filter { !before.contains($0) }
+    let body = new.first.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+    check(new.count == 1 && body.contains("Call graph"), "a blocked main thread leaves one stack report",
+          "\(new.count) report(s), \(body.count) characters")
+    for file in new { try? FileManager.default.removeItem(at: file) }
+}
+
 exit(fail ? 1 : 0)

@@ -17,6 +17,8 @@ protocol TranscriptionPipeline: AnyObject {
     var onPartial: ((String) -> Void)? { get set }
     func start()
     func stop()
+    /// After stop(): returns once every pending word has been delivered.
+    func finish() async
     func append(_ buffer: AVAudioPCMBuffer)
 }
 
@@ -455,10 +457,16 @@ final class AudioCaptureManager: NSObject, @unchecked Sendable {
             }
         }
 
-        // Stop recognition (flushes any pending tail first)
-        micPipeline?.stop()
+        // Stop recognition. Each pipeline flushes its pending tail after
+        // this returns; from here on lines are collected, not delivered,
+        // for the session to pick up with finishTranscription().
+        let pipelines = [micPipeline, sysPipeline].compactMap { $0 }
+        deliveryLock.withLock {
+            deliveryEnded = true
+            finishing += pipelines
+        }
+        pipelines.forEach { $0.stop() }
         micPipeline = nil
-        sysPipeline?.stop()
         sysPipeline = nil
         // Held short mic lines are collected synchronously by the session via
         // drainHeldShortLines() before it saves (an emit here would land on
@@ -473,6 +481,23 @@ final class AudioCaptureManager: NSObject, @unchecked Sendable {
     @MainActor
     func drainHeldShortLines() -> [Utterance] {
         shortEchoGate.close()
+    }
+
+    /// Lines recognized before Stop that had not reached the session yet.
+    func drainUndelivered() -> [Utterance] {
+        deliveryLock.withLock {
+            defer { undelivered = [] }
+            return undelivered
+        }
+    }
+
+    /// The words the recognizers were still working on at stop(). Waits for
+    /// their last pass; the caller bounds the wait.
+    func finishTranscription() async -> [Utterance] {
+        let pipelines = deliveryLock.withLock { finishing }
+        for pipeline in pipelines { await pipeline.finish() }
+        deliveryLock.withLock { finishing = [] }
+        return drainUndelivered()
     }
 
     // MARK: - Mid-call language switch
@@ -732,9 +757,21 @@ final class AudioCaptureManager: NSObject, @unchecked Sendable {
     }
 
     private func emit(_ u: Utterance) {
-        Task { @MainActor [onUtterance] in
-            onUtterance?(u)
-        }
+        deliveryLock.withLock { undelivered.append(u) }
+        Task { @MainActor [weak self] in self?.deliverPending() }
+    }
+
+    // Lines wait here for the main actor, so Stop can take the ones that
+    // have not been delivered instead of losing them.
+    private let deliveryLock = NSLock()
+    private var undelivered: [Utterance] = []
+    private var deliveryEnded = false
+    private var finishing: [any TranscriptionPipeline] = []
+
+    @MainActor
+    private func deliverPending() {
+        guard !deliveryLock.withLock({ deliveryEnded }) else { return }
+        for u in drainUndelivered() { onUtterance?(u) }
     }
 
     /// Deliver held short mic lines that are done waiting with no system
@@ -1658,6 +1695,11 @@ private final class RecognitionPipeline: TranscriptionPipeline, @unchecked Senda
             self.task = nil
             self.onPartial?("")
         }
+    }
+
+    /// stop()'s flush runs on the serial queue, so one more hop is enough.
+    func finish() async {
+        await withCheckedContinuation { done in queue.async { done.resume() } }
     }
 
     /// Append audio. Safe from any thread (mic tap / SCStream queue).

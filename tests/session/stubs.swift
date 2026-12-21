@@ -59,6 +59,16 @@ final class AudioCaptureManager {
     /// it: Stop closes it (drain) and releases hand lines over synchronously.
     let shortEchoGate = ShortEchoGate()
     func drainHeldShortLines() -> [Utterance] { shortEchoGate.close() }
+    /// Lines the recognizers had not handed over at Stop, and what their
+    /// last pass returns after it.
+    var undelivered: [Utterance] = []
+    func drainUndelivered() -> [Utterance] { defer { undelivered = [] }; return undelivered }
+    var finalWords: [Utterance] = []
+    var finalWordsDelay: Duration?
+    func finishTranscription() async -> [Utterance] {
+        if let finalWordsDelay { try? await Task.sleep(for: finalWordsDelay) }
+        return finalWords
+    }
     /// The real manager's main-thread release block.
     func releaseHeldShortLines(now: TimeInterval) {
         for u in shortEchoGate.release(now: now) { onUtterance?(u) }

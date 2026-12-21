@@ -34,6 +34,7 @@ struct MeetMouseApp: App {
                                                object: nil, queue: nil) { _ in
             SpeakerAudioArchive.discardAll()
         }
+        HangMonitor.shared.start()
         // First line of every run: which binary produced this log. Field
         // debugging 2026-08-10 had to fingerprint the version from log-line
         // *ordering* because nothing ever logged it.
@@ -650,7 +651,12 @@ final class MeetMouseDelegate: NSObject, NSApplicationDelegate {
             warning.runModal()
             return .terminateCancel
         }
-        return .terminateNow
+        // Saved already; a moment more puts the last words in the file.
+        Task { @MainActor in
+            await liveSession.waitForFinalWords()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {

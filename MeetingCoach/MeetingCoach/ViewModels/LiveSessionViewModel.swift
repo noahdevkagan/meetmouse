@@ -20,6 +20,12 @@ final class LiveSessionViewModel {
     /// line under the committed transcript. Cleared on emit/stop.
     var livePartials: [String: String] = [:]
     @ObservationIgnored private var lastRemotePartial = Date.distantPast
+    /// When each pending line first appeared, session-relative.
+    @ObservationIgnored private var partialSince: [String: TimeInterval] = [:]
+    /// Pending lines saved at Stop, by row, with the channel they came
+    /// from. The recognizers' last pass replaces them (applyFinalWords).
+    @ObservationIgnored private var provisionalRows: [UUID: String] = [:]
+    @ObservationIgnored private var finalWordsTask: Task<Void, Never>?
     /// When the current stretch of "remote speech pending" began. Steady
     /// room tone or music can hold the far-side window open, so deferral
     /// is capped instead of silencing turn-sensitive nudges all call.
@@ -643,6 +649,7 @@ final class LiveSessionViewModel {
             if speaker == "Them" { self.lastRemotePartial = text.isEmpty ? .distantPast : Date() }
             if text.isEmpty {
                 let previous = self.livePartials.removeValue(forKey: speaker)
+                self.partialSince[speaker] = nil
                 if speaker == "Them", previous != nil {
                     // The commit and partial clear arrive in separate callbacks.
                     // Recheck promptly once both have reached the main actor.
@@ -654,6 +661,7 @@ final class LiveSessionViewModel {
                 }
             } else {
                 self.livePartials[speaker] = text
+                if self.partialSince[speaker] == nil { self.partialSince[speaker] = self.elapsedTime }
                 self.overlaySpeaker = speaker
                 self.overlaySpeechAt = Date()
             }
@@ -912,6 +920,12 @@ final class LiveSessionViewModel {
         for u in captureManager?.drainHeldShortLines() ?? [] {
             insertUtterance(u)
         }
+        // Lines recognized but not delivered yet. The pending line of that
+        // speaker is the preview of the same words, so it goes.
+        for u in captureManager?.drainUndelivered() ?? [] {
+            livePartials[u.speaker] = nil
+            insertUtterance(u)
+        }
         // Kept (not nil'd into oblivion) so a rename from the post-session
         // view can still reach the diarizers' collected voice clips.
         endedCaptureManager = captureManager
@@ -939,17 +953,20 @@ final class LiveSessionViewModel {
         // pane looking empty (nothing committed yet -> empty state).
         for (speaker, text) in livePartials
         where !text.trimmingCharacters(in: .whitespaces).isEmpty {
-            insertUtterance(Utterance(t: elapsedTime, speaker: speaker,
-                                      text: text, endT: elapsedTime))
+            let row = pendingRow(speaker, text)
+            insertUtterance(row)
+            if !isDemo { provisionalRows[row.id] = speaker }
         }
         livePartials = [:]
+        partialSince = [:]
         // With both channels complete: drop "You" text that repeats what the
         // far side was saying at that moment (speaker bleed the live filter
         // could not judge yet) and rejoin sentences an interjection split.
         // Before the turns, the save and the notes, so all three agree.
         if !isDemo, !utterances.isEmpty {
             let cleaned = TranscriptReconciler.finalize(
-                utterances, dualChannel: !micOnly, pinned: userLabeledRows)
+                utterances, dualChannel: !micOnly,
+                pinned: userLabeledRows.union(provisionalRows.keys))
             if cleaned.echoWordsRemoved > 0 || cleaned.sentencesRejoined > 0 {
                 utterances = cleaned.utterances
                 transcriptCleanedAtStop = cleaned.echoWordsRemoved > 0
@@ -1043,7 +1060,14 @@ final class LiveSessionViewModel {
             try? MeetingNotesFile.replacingReview(in: content, with: recap)
                 .write(toFile: endedPath, atomically: true, encoding: .utf8)
         }
+        let finalWords = Task { [weak self] in
+            let words = await Self.finalWords(from: manager)
+            guard let self, self.sessionToken == generation else { return }
+            self.applyFinalWords(words)
+        }
+        finalWordsTask = finalWords
         let pass = Task { [weak self] in
+            await finalWords.value
             let finals = await manager.finalSpeakerPass()
             guard let self, !Task.isCancelled else { return }
             guard self.sessionToken == generation else {
@@ -1064,7 +1088,77 @@ final class LiveSessionViewModel {
             await Self.wait(for: pass, upTo: FinalSpeakerPass.notesWaitSeconds)
             if pass.isCancelled { manager.cancelFinalSpeakerPass() }
         }
-        generateReview(ollamaManager: ollamaManager, settings: settings, speakerPass: verification)
+        generateReview(ollamaManager: ollamaManager, settings: settings,
+                       speakerPass: verification, finalWords: finalWords)
+    }
+
+    /// How long the last words may take. One pass is well under a second;
+    /// this only matters when the recognizer is stuck.
+    private static let finalWordsSeconds: TimeInterval = 5
+
+    private static func finalWords(from manager: AudioCaptureManager) async -> [Utterance] {
+        final class Box: @unchecked Sendable { var words: [Utterance] = [] }
+        let box = Box()
+        let flush = Task { @MainActor in box.words = await manager.finishTranscription() }
+        await wait(for: flush, upTo: finalWordsSeconds)
+        return box.words
+    }
+
+    /// Quitting: the transcript is saved, but its last words may still be
+    /// on their way (bounded, see finalWordsSeconds).
+    func waitForFinalWords() async {
+        await finalWordsTask?.value
+    }
+
+    /// A pending line as a transcript row, from when it appeared until now.
+    private func pendingRow(_ speaker: String, _ text: String) -> Utterance {
+        // The preview shows up about a second into the speech.
+        let start = max(0, (partialSince[speaker] ?? elapsedTime) - 1)
+        let previousEnd = utterances.last { $0.speaker == speaker }?.endT ?? 0
+        return Utterance(t: max(start, min(previousEnd, elapsedTime)), speaker: speaker,
+                         text: text, endT: elapsedTime)
+    }
+
+    /// The recognizers' last pass covers the pending lines saved at Stop
+    /// plus whatever was said after them: put it in their place, in the
+    /// transcript and the saved file.
+    private func applyFinalWords(_ words: [Utterance]) {
+        let provisional = provisionalRows
+        provisionalRows = [:]
+        guard !isLive, savedPath != nil, !words.isEmpty || !provisional.isEmpty else { return }
+        var labels: [String: String] = [:]
+        var settled: Set<String> = []
+        for (id, speaker) in provisional where words.contains(where: { $0.speaker == speaker }) {
+            guard let i = utterances.firstIndex(where: { $0.id == id }) else {
+                // Edited since Stop: the user's version stands.
+                settled.insert(speaker)
+                continue
+            }
+            if userLabeledRows.remove(id) != nil { labels[speaker] = utterances[i].speaker }
+            utterances.remove(at: i)
+        }
+        let before = utterances.count
+        for var word in words where !settled.contains(word.speaker) {
+            if let label = labels[word.speaker] {
+                word.speaker = label
+                userLabeledRows.insert(word.id)
+            }
+            insertUtterance(word)
+        }
+        let added = utterances.count - before
+        if added > 0, !latestSystemSegments.isEmpty {
+            applyDiarization(latestSystemSegments, channel: .system)
+        }
+        let cleaned = TranscriptReconciler.finalize(
+            utterances, dualChannel: !micOnly, pinned: userLabeledRows)
+        guard added > 0 || cleaned.echoWordsRemoved > 0 || cleaned.sentencesRejoined > 0 else { return }
+        utterances = cleaned.utterances
+        var builder = TurnBuilder()
+        builder.rebuild(utterances)
+        turns = builder.turns
+        talkStats.update(turns: turns, elapsed: elapsedTime)
+        rewriteSavedTranscript()
+        mclog("[VM] Final words: \(added) line(s) after Stop")
     }
 
     /// Wait for `task`, but no longer than `seconds`.
@@ -1242,6 +1336,9 @@ final class LiveSessionViewModel {
         utterances = []
         turns = []
         livePartials = [:]
+        partialSince = [:]
+        provisionalRows = [:]
+        finalWordsTask = nil
         speakerNameSuggestions = []
         rejectedNameSuggestions = []
         channelLabels = [:]
@@ -1377,7 +1474,9 @@ final class LiveSessionViewModel {
                 rebuilt.append(u)
                 continue
             }
-            if let parts = Self.splitByDiarization(u, segments: window) {
+            // A pending line stays one row until its final text replaces it.
+            if provisionalRows[u.id] == nil,
+               let parts = Self.splitByDiarization(u, segments: window) {
                 rebuilt.append(contentsOf: parts)
                 changed = true
                 continue
@@ -2125,7 +2224,8 @@ final class LiveSessionViewModel {
     }
 
     func generateReview(ollamaManager: OllamaManager, settings: SettingsViewModel,
-                        speakerPass: Task<Void, Never>? = nil) {
+                        speakerPass: Task<Void, Never>? = nil,
+                        finalWords: Task<Void, Never>? = nil) {
         guard !isGeneratingSummary else { return }
         guard !utterances.isEmpty else {
             // An empty session still holds whatever it pinned.
@@ -2178,6 +2278,8 @@ final class LiveSessionViewModel {
             detected: languageTally.dominant)
 
         Task {
+            // Draft from the complete transcript, not one missing its end.
+            await finalWords?.value
             var summary: String?
             let ready: Bool
             if let pinnedModel {
@@ -2658,8 +2760,11 @@ final class LiveSessionViewModel {
         lastCheckpointAt = elapsedTime
         var rows = resolvedRows()
         for (speaker, text) in livePartials where !text.trimmingCharacters(in: .whitespaces).isEmpty {
-            rows.append(Utterance(t: elapsedTime, speaker: displaySpeaker(speaker), text: text))
+            var row = pendingRow(speaker, text)
+            row.speaker = displaySpeaker(speaker)
+            rows.append(row)
         }
+        rows = TranscriptReconciler.sortedByTime(rows)
         guard !rows.isEmpty else { return }
         let title = meetingTitleProvider?() ?? Self.sessionTitle(context: sessionContext) ?? "Meeting"
         let draft = sessionDocument(startedAt: startedAt, title: "Recovered — " + title, rows: rows)

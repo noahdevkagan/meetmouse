@@ -1906,6 +1906,8 @@ private struct SessionsSection: View {
     /// URL + resolved display title (header title falling back to the date)
     /// loaded together so a rename can refresh what's on screen.
     @State private var recent: [(url: URL, title: String)] = []
+    @State private var loadedRecent = false
+    @State private var reloadTask: Task<Void, Never>?
     @State private var renameTarget: URL?
     @State private var renameText = ""
     /// Collapsed = the 4 most recent; "See all" reveals the full archive
@@ -2002,7 +2004,7 @@ private struct SessionsSection: View {
                 .padding(.horizontal, 10).padding(.top, 8)
             }
 
-            if recent.isEmpty && !liveSession.isLive {
+            if loadedRecent && recent.isEmpty && !liveSession.isLive {
                 Text("Saved chats appear here.")
                     .font(.caption2).foregroundStyle(.tertiary)
             }
@@ -2039,8 +2041,18 @@ private struct SessionsSection: View {
     private func reloadRecent() {
         // AI reviews supply semantic titles. Until then use the saved title
         // or date, rather than persisting guesses from word frequency.
-        recent = TranscriptSearch.sessionFiles().map { url in
-            (url: url, title: TranscriptSearch.displayTitle(for: url))
+        // Off the main thread: a file per meeting, and with iCloud Documents
+        // an evicted one downloads on first read.
+        reloadTask?.cancel()
+        reloadTask = Task {
+            let loaded = await Task.detached(priority: .userInitiated) {
+                TranscriptSearch.sessionFiles().map { url in
+                    (url: url, title: TranscriptSearch.displayTitle(for: url))
+                }
+            }.value
+            guard !Task.isCancelled else { return }
+            recent = loaded
+            loadedRecent = true
         }
     }
 }

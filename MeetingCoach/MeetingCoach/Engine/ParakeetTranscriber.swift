@@ -122,6 +122,7 @@ final class ParakeetPipeline: TranscriptionPipeline, @unchecked Sendable {
     private var newAudioSinceTick = false
     private var running = false
     private var tickTask: Task<Void, Never>?
+    private var flushTask: Task<Void, Never>?   // lock-guarded
     /// Tick counter for the partial-refresh throttle; touched only from the
     /// (serial) tick loop.
     private var tickCount = 0
@@ -212,21 +213,29 @@ final class ParakeetPipeline: TranscriptionPipeline, @unchecked Sendable {
         lock.lock()
         running = false
         lock.unlock()
-        tickTask?.cancel()
+        // The loop ends itself on `running`. Not cancelled: a commit may be
+        // mid-inference in it, and its window exists nowhere else.
         tickTask = nil
         // Flush whatever is pending so the transcript tail isn't lost.
         // Strong capture on purpose: the capture manager drops its reference
         // right after stop() returns, and a weak self would let the pipeline
         // deallocate before this flush ever runs.
-        Task { [self] in
+        let flush = Task { [self] in
             // Mid-swap the model is unloaded; flush once the switch resumes
             // (it always does), not into the gap where transcribe is nil.
-            while withLock({ held }) {
+            // A pass still running goes first, so lines stay in order.
+            while withLock({ held || inFlight > 0 }) {
                 try? await Task.sleep(for: .milliseconds(50))
             }
             if let rest = sampleDrain?(), !rest.isEmpty { accept(rest) }
             await commit(force: true)
         }
+        withLock { flushTask = flush }
+    }
+
+    /// After stop(): returns once every pending word has been delivered.
+    func finish() async {
+        await withLock { flushTask }?.value
     }
 
     /// Append audio from the tap/stream thread. Any format — resampled here.
@@ -477,14 +486,23 @@ final class ParakeetPipeline: TranscriptionPipeline, @unchecked Sendable {
         }
     }
 
+    /// The first `share` of the words: the preview covers a whole window,
+    /// a pause cut commits only its start.
+    static func leadingWords(of text: String, share: Double) -> String {
+        guard share < 1 else { return text }
+        let words = text.split(separator: " ")
+        return words.prefix(Int((Double(words.count) * share).rounded())).joined(separator: " ")
+    }
+
     /// Commit the window. `upTo`: only its first `upTo` samples; the rest
     /// stays as the start of the next window.
     private func commit(force: Bool, upTo cut: Int? = nil) async {
         let inputDelay = self.inputDelay
-        let (snapshot, started, ended, reusable): ([Float], Date?, Date?, Bool) = withLock {
-            guard force || chunkStartedAt != nil else { return ([], nil, nil, false) }
+        let (snapshot, started, ended, reusable, share): ([Float], Date?, Date?, Bool, Double) = withLock {
+            guard force || chunkStartedAt != nil else { return ([], nil, nil, false, 1) }
             if let cut, let s = chunkStartedAt, cut > leadSamples, cut < samples.count {
                 let snap = Array(samples[..<cut])
+                let share = Double(cut) / Double(samples.count)
                 let cutAt = s.addingTimeInterval(Double(cut - leadSamples) / 16_000)
                 samples.removeFirst(cut)
                 if hasVoice(samples) {
@@ -505,7 +523,7 @@ final class ParakeetPipeline: TranscriptionPipeline, @unchecked Sendable {
                     newAudioSinceTick = false
                     voicedSinceLastPartial = false
                 }
-                return (snap, s, cutAt, false)
+                return (snap, s, cutAt, false, share)
             }
             let snap = samples
             let s = chunkStartedAt
@@ -517,7 +535,7 @@ final class ParakeetPipeline: TranscriptionPipeline, @unchecked Sendable {
             leadSamples = 0
             newAudioSinceTick = false
             voicedSinceLastPartial = false
-            return (snap, s, e, r)
+            return (snap, s, e, r, 1)
         }
         guard !snapshot.isEmpty else { return }
 
@@ -537,8 +555,19 @@ final class ParakeetPipeline: TranscriptionPipeline, @unchecked Sendable {
             // typical call this halves commit-path inference.
             text = priorPartial
         } else {
-            guard let fresh = await transcribeCurrent(snapshot) else { return }
-            text = fresh
+            var fresh = await transcribeCurrent(snapshot)
+            if fresh == nil {
+                // The window is already out of the buffer: giving up here
+                // would lose up to 30 s of speech.
+                try? await Task.sleep(for: .milliseconds(300))
+                fresh = await transcribeCurrent(snapshot)
+            }
+            if let fresh {
+                text = fresh
+            } else {
+                mclog("[Parakeet:\(speaker)] Commit failed twice; keeping the preview text")
+                text = Self.leadingWords(of: priorPartial, share: share)
+            }
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
