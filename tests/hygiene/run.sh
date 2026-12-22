@@ -11,5 +11,7 @@ swiftc -O -o "$OUT/hygienecheck" \
   tests/hygiene/main.swift \
   MeetingCoach/MeetingCoach/App/AppBundleNameMigration.swift \
   MeetingCoach/MeetingCoach/Engine/TranscriptCleanup.swift \
+  MeetingCoach/MeetingCoach/Engine/HangMonitor.swift \
+  MeetingCoach/MeetingCoach/Engine/Mclog.swift \
   MeetingCoach/MeetingCoach/Engine/MicrophoneFormatPolicy.swift
 "$OUT/hygienecheck"

@@ -7,6 +7,13 @@ to commit subjects since the previous tag.
 
 Keep bullets short and user-facing — what changed for *them*, not how.
 
+## Unreleased
+
+- The last thing said before you click Stop, or quit, is now kept in full. Before, the final second or two could be missing from the transcript and notes.
+- If transcribing a stretch of speech fails, MeetMouse tries again and otherwise keeps the text it was already showing, instead of dropping it.
+- The meetings list no longer reads every full transcript to show its titles, so the window stays responsive with a large library.
+- If MeetMouse ever freezes, it saves a small technical report on your Mac (no transcript text, never sent). Send Feedback shows you the file so you can attach it.
+
 ## 0.41.0 — 2026-12-15
 
 - If MeetMouse quits unexpectedly or your Mac shuts down mid-call, the transcript is backed up every 30 seconds and shows up in Meetings as "Recovered" the next time you open the app. Recovered meetings stay private unless you share them.

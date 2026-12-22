@@ -5,6 +5,18 @@ Auto-injected into every Claude session in this repo (SessionStart hook in
 Keep it short: current state, outstanding work, and the prompt to start from.
 The durable "why" behind choices goes in `decisions.md`, not here.
 
+## Current state (2026-12-21): reliability fixes (branch claude/confident-galileo-d5ahks)
+
+From an audit of transcription and speed. Written without a Mac; CI builds and runs the suites.
+1. Last words before Stop: save at once as before, then the pipelines' final flush replaces the
+   on-screen preview in the transcript, the file and the notes (5 s bound; Quit waits for it).
+2. A recognition pass that fails at commit is retried once, then falls back to the preview.
+3. Mid-call freeze (one customer, three reports on 0.39.0, cause unknown): `HangMonitor` writes
+   a local stack sample when the main thread stalls. Ask that customer for the file.
+4. Sidebar titles: read only the file header, off the main thread.
+Before release: on real hardware, talk right up to Stop and to Quit and check the last sentence;
+stop the main thread in a release build and check that `sample` can attach to it.
+
 ## Current state (2026-12-14): five audit fixes
 
 Implemented in this workspace. Original plan and outcomes:

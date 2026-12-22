@@ -326,6 +326,91 @@ func runTests() async {
         check(body.contains("Sounds good."), "saved session includes the held short line")
     }
 
+    // 1c. The recognizers finish their last pass after Stop. It replaces
+    //     the preview saved at Stop, in the transcript and in the file.
+    do {
+        let vm = LiveSessionViewModel()
+        vm.startLive(context: PreCallContext())
+        try? await Task.sleep(for: .milliseconds(300))
+        guard let capture = AudioCaptureManager.last else {
+            check(false, "capture manager wired (1c)"); return
+        }
+        capture.onUtterance?(Utterance(t: 0.1, speaker: "You", text: "Let us settle the zebra invoice.", endT: 0.2))
+        capture.onPartialText?("You", "I will send")
+        capture.onPartialText?("Them", "Perfect talk")
+        capture.finalWords = [Utterance(t: 0.25, speaker: "You", text: "I will send the zebra invoice on Friday.", endT: 0.3)]
+        capture.finalWordsDelay = .milliseconds(100)
+        vm.stopLive()
+        let read = { vm.savedPath.flatMap { try? String(contentsOfFile: $0, encoding: .utf8) } ?? "" }
+        check(read().contains("I will send"), "preview is saved at once on Stop")
+        check(vm.finalWordsPending, "Quit right after Stop knows to wait")
+        await vm.waitForFinalWords()
+        check(!vm.finalWordsPending, "and stops waiting once they are in")
+        let texts = vm.utterances.map(\.text)
+        check(texts.filter { $0.contains("I will send") } == ["I will send the zebra invoice on Friday."],
+              "final words replace the preview, once", "\(texts)")
+        check(texts.contains("Perfect talk"), "a preview with no final text is kept", "\(texts)")
+        check(read().contains("zebra invoice on Friday.") && vm.turns.contains { $0.text.contains("on Friday") },
+              "final words reach the saved file and the pane", read())
+        vm.deleteSession()
+    }
+
+    // 1d. A line recognized but not delivered when Stop is hit is kept, and
+    //     its own preview is not saved next to it.
+    do {
+        let vm = LiveSessionViewModel()
+        vm.startLive(context: PreCallContext())
+        try? await Task.sleep(for: .milliseconds(300))
+        guard let capture = AudioCaptureManager.last else {
+            check(false, "capture manager wired (1d)"); return
+        }
+        capture.onPartialText?("Them", "We start Monday")
+        capture.undelivered = [Utterance(t: 0.1, speaker: "Them", text: "We start Monday morning.", endT: 0.3)]
+        vm.stopLive()
+        await vm.waitForFinalWords()
+        check(vm.utterances.map(\.text) == ["We start Monday morning."],
+              "undelivered line kept without its preview", "\(vm.utterances.map(\.text))")
+        vm.deleteSession()
+    }
+
+    // 1e. Final words of a meeting never land in the next one.
+    do {
+        let vm = LiveSessionViewModel()
+        vm.startLive(context: PreCallContext())
+        try? await Task.sleep(for: .milliseconds(200))
+        guard let capture = AudioCaptureManager.last else {
+            check(false, "capture manager wired (1e)"); return
+        }
+        capture.onUtterance?(Utterance(t: 0.1, speaker: "You", text: "First call.", endT: 0.2))
+        capture.finalWords = [Utterance(t: 0.3, speaker: "You", text: "Late words.", endT: 0.4)]
+        capture.finalWordsDelay = .milliseconds(150)
+        vm.stopLive()
+        let first = vm.savedPath
+        vm.startLive(context: PreCallContext())
+        try? await Task.sleep(for: .milliseconds(300))
+        check(vm.utterances.isEmpty, "late final words stay out of the next meeting")
+        vm.stopLive()
+        if let first { try? FileManager.default.removeItem(atPath: first) }
+    }
+
+    // Titles come from the header alone, however long the file.
+    do {
+        let file = scratch.appendingPathComponent("2026-01-02T03-04_header.md")
+        let long = String(repeating: "- [00:01] You: é long line of talk\n", count: 5_000)
+        func title(_ header: String) -> String? {
+            try? (header + long).write(to: file, atomically: true, encoding: .utf8)
+            return TranscriptSearch.headerTitle(at: file)
+        }
+        check(title("# S\n**Title:** Café plan\n\n## Transcript\n") == "Café plan", "title read from a long file")
+        check(title("# S\n**Goal:** " + String(repeating: "é", count: 9_000)
+                    + "\n**Title:** After a long line\n## Transcript\n") == "After a long line",
+              "title found past the first chunk")
+        check(title("# S\n\n## Transcript\n**Title:** not a title\n") == nil, "a transcript line is never a title")
+        try? "# S\n**Title:** Short".write(to: file, atomically: true, encoding: .utf8)
+        check(TranscriptSearch.headerTitle(at: file) == "Short", "title on an unterminated last line")
+        try? FileManager.default.removeItem(at: file)
+    }
+
     // 2. Committed speech before the first 5s signal tick must also stay
     //    visible: per-utterance evaluation builds turns immediately, and
     //    Stop must not lose them (or the final pending tail on top).

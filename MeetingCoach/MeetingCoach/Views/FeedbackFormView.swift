@@ -7,6 +7,7 @@ import AppKit
 struct FeedbackFormView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
+    @State private var hangReport: URL?
 
     private static let address = "support@meetmouse.com"
 
@@ -27,6 +28,18 @@ struct FeedbackFormView: View {
                 .overlay(RoundedRectangle(cornerRadius: 8)
                     .strokeBorder(Color.secondary.opacity(0.2)))
 
+            if let hangReport {
+                HStack {
+                    Text("MeetMouse froze recently and saved a report on this Mac. Attaching it to your email helps us fix it.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Show Report") {
+                        NSWorkspace.shared.activateFileViewerSelecting([hangReport])
+                    }
+                }
+            }
+
             HStack {
                 Text(Self.address)
                     .font(.caption)
@@ -46,6 +59,7 @@ struct FeedbackFormView: View {
         }
         .padding(16)
         .frame(width: 440)
+        .onAppear { hangReport = HangMonitor.reports().first }
     }
 
     private func send() {

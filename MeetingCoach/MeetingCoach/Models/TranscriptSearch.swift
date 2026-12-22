@@ -98,11 +98,7 @@ enum TranscriptSearch {
     /// (person · subject, written at save time or via rename), else the
     /// filename date.
     static func displayTitle(for file: URL) -> String {
-        if let content = try? String(contentsOf: file, encoding: .utf8),
-           let header = headerTitle(in: content) {
-            return header
-        }
-        return title(for: file)
+        headerTitle(at: file) ?? title(for: file)
     }
 
     /// Parse the "**Title:** …" line from a session file's header block
@@ -120,8 +116,25 @@ enum TranscriptSearch {
     }
 
     static func headerTitle(at file: URL) -> String? {
-        guard let content = try? String(contentsOf: file, encoding: .utf8) else { return nil }
-        return headerTitle(in: content)
+        headerTitle(in: headerBlock(of: file) ?? "")
+    }
+
+    /// The start of a file, enough to hold its header: titles are read for
+    /// every saved meeting at once, and transcripts run to hundreds of KB.
+    private static func headerBlock(of file: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        var data = Data()
+        while let more = try? handle.read(upToCount: 8_192), !more.isEmpty {
+            data.append(more)
+            // Lossy: the chunk can end inside a character. Only whole lines
+            // count, so a cut title is never returned.
+            let lines = String(decoding: data, as: UTF8.self).components(separatedBy: "\n").dropLast()
+            if lines.count >= 16 || lines.contains(where: { $0.hasPrefix("## ") }) {
+                return lines.joined(separator: "\n")
+            }
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// Everyday conversation words that carry no topic. Aggressive on

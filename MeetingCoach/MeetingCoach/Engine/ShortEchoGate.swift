@@ -196,8 +196,10 @@ final class ShortEchoGate: @unchecked Sendable {
     func submit(_ u: Utterance, onSpeakers: Bool, now: TimeInterval) -> Decision {
         guard onSpeakers, Self.isShort(u.text) else { return .deliver }
         lock.lock(); defer { lock.unlock() }
-        guard !closed else { return .deliver }
+        // Checked after Stop too: the mic's last pass can be the far side's
+        // "Bye." and the stop-time cleanup only judges three words or more.
         if matches(u) { return .drop }
+        guard !closed else { return .deliver }
         // Far side not voiced during this line: nothing could bleed.
         guard farVoiced(from: u.t - Self.farActivitySlack,
                         to: u.endT + Self.farActivitySlack) else { return .deliver }
@@ -236,9 +238,9 @@ final class ShortEchoGate: @unchecked Sendable {
         return due.sorted { $0.t < $1.t }
     }
 
-    /// Stop: hand back everything still held and pass every later line
-    /// straight through. Atomic with `submit`, so a line in flight is either
-    /// returned here or delivered untouched, never held after this.
+    /// Stop: hand back everything still held. A later line is dropped if its
+    /// twin is already known, else passed straight through. Atomic with
+    /// `submit`, so a line in flight is never held after this.
     func close() -> [Utterance] {
         lock.lock(); defer { lock.unlock() }
         closed = true
