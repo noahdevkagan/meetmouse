@@ -431,6 +431,15 @@ do {  // (b) a mic line still in deliver when Stop runs: never held after it
 }
 
 // -- Window is really ~2 s, partials included --
+do {  // (c) the mic's last pass after Stop: known bleed goes, real words stay
+    let s = CaptureSim()
+    s.farAudio(10.0, 10.5)
+    s.farPartial("Bye.", at: 10.8)
+    s.stop()
+    s.mic(10.1, 10.4, "Bye.", at: 11.0)
+    s.mic(10.2, 10.6, "Thanks.", at: 11.0)
+    check("after Stop: short bleed dropped, real line delivered", s.late.map(\.text) == ["Thanks."])
+}
 do {  // guest "Bye.", then keeps going; user's own "Bye." 3 s later is kept
     let s = CaptureSim()
     s.farAudio(10.0, 10.4)

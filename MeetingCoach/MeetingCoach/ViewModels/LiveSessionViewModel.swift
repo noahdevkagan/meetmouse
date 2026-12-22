@@ -26,6 +26,7 @@ final class LiveSessionViewModel {
     /// from. The recognizers' last pass replaces them (applyFinalWords).
     @ObservationIgnored private var provisionalRows: [UUID: String] = [:]
     @ObservationIgnored private var finalWordsTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var finalWordsPending = false
     /// When the current stretch of "remote speech pending" began. Steady
     /// room tone or music can hold the far-side window open, so deferral
     /// is capped instead of silencing turn-sensitive nudges all call.
@@ -1064,7 +1065,9 @@ final class LiveSessionViewModel {
             let words = await Self.finalWords(from: manager)
             guard let self, self.sessionToken == generation else { return }
             self.applyFinalWords(words)
+            self.finalWordsPending = false
         }
+        finalWordsPending = true
         finalWordsTask = finalWords
         let pass = Task { [weak self] in
             await finalWords.value
@@ -1339,6 +1342,7 @@ final class LiveSessionViewModel {
         partialSince = [:]
         provisionalRows = [:]
         finalWordsTask = nil
+        finalWordsPending = false
         speakerNameSuggestions = []
         rejectedNameSuggestions = []
         channelLabels = [:]

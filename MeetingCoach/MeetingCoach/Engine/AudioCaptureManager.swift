@@ -824,11 +824,11 @@ final class AudioCaptureManager: NSObject, @unchecked Sendable {
     /// Session-relative seconds: the clock both pipelines stamp utterances with.
     private var sessionNow: TimeInterval { Date().timeIntervalSince(startTime) }
 
-    /// The short-bleed gate applies only while live, dual-channel, and the
-    /// call plays through the built-in speakers. A late pipeline flush after
-    /// stop() bypasses it, so nothing is held past the session's save.
+    /// The short-bleed gate applies only when dual-channel and the call plays
+    /// through the built-in speakers. The final flush after stop() is judged
+    /// too; the gate is closed by then, so it drops or delivers, never holds.
     private var shortEchoGateOn: Bool {
-        isRunning && hasSystemAudio && micStateLock.withLock { outputOnBuiltInSpeakers }
+        hasSystemAudio && micStateLock.withLock { outputOnBuiltInSpeakers }
     }
 
     // MARK: - Microphone

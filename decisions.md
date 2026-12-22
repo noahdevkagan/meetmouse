@@ -2795,6 +2795,10 @@ no SwiftUI environment.
 * The mid-call freeze reported on 0.39.0 has no known cause, so nothing here claims to fix it.
   `HangMonitor` runs `/usr/bin/sample` on our own process when the main thread is silent for
   4 s. Kept in ~/Library/Logs/MeetMouse, stack frames only, never sent: it follows the
-  no-telemetry rule, and the user decides whether to mail it.
+  no-telemetry rule, and the user decides whether to mail it. The ping goes through the main
+  run loop, not the main queue: an alert opened from a main-queue block holds that queue while
+  the app is fine.
+* Now that lines finished after Stop are kept, the closed short-echo gate still drops one whose
+  far-side twin is known; the stop-time cleanup only judges three words or more.
 * Correction: Parakeet can take custom vocabulary. FluidAudio 0.15.5, the version in use, has a
   CTC rescorer for it. "Parakeet takes no vocabulary" in earlier entries is wrong. Not built yet.

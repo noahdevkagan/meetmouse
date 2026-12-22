@@ -343,7 +343,9 @@ func runTests() async {
         vm.stopLive()
         let read = { vm.savedPath.flatMap { try? String(contentsOfFile: $0, encoding: .utf8) } ?? "" }
         check(read().contains("I will send"), "preview is saved at once on Stop")
+        check(vm.finalWordsPending, "Quit right after Stop knows to wait")
         await vm.waitForFinalWords()
+        check(!vm.finalWordsPending, "and stops waiting once they are in")
         let texts = vm.utterances.map(\.text)
         check(texts.filter { $0.contains("I will send") } == ["I will send the zebra invoice on Friday."],
               "final words replace the preview, once", "\(texts)")

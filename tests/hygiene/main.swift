@@ -185,6 +185,11 @@ do {
     let before = Set(HangMonitor.reports())
     HangMonitor.shared.start()
     RunLoop.main.run(until: Date().addingTimeInterval(6))
+    // An alert opened from a main-queue block: that queue is held, but the
+    // run loop still answers, so it is not a freeze.
+    DispatchQueue.main.async { RunLoop.main.run(until: Date().addingTimeInterval(8)) }
+    RunLoop.main.run(until: Date().addingTimeInterval(10))
+    check(Set(HangMonitor.reports()) == before, "an open alert is not a freeze")
     Thread.sleep(forTimeInterval: 12)
     RunLoop.main.run(until: Date().addingTimeInterval(4))
     let new = HangMonitor.reports().filter { !before.contains($0) }

@@ -394,11 +394,18 @@ final class ParakeetPipeline: TranscriptionPipeline, @unchecked Sendable {
                 voicedSinceLastPartial = false
                 return samples
             }
-            guard let text = await transcribeCurrent(snapshot) else { return }
+            guard let text = await transcribeCurrent(snapshot) else {
+                // The last preview misses this audio: the commit must not
+                // reuse it.
+                withLock { voicedSinceLastPartial = true }
+                return
+            }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if isRunning, !trimmed.isEmpty, trimmed != lastPartial {
+            if !trimmed.isEmpty, trimmed != lastPartial {
+                // Kept even when Stop landed during this pass: the final
+                // flush waits for it and may reuse it.
                 lastPartial = trimmed
-                onPartial?(trimmed)
+                if isRunning { onPartial?(trimmed) }
             }
         }
     }

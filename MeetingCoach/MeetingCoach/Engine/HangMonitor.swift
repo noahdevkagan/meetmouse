@@ -71,9 +71,12 @@ final class HangMonitor: @unchecked Sendable {
         }
         guard pingedAt == nil else { return }
         pingedAt = now
-        DispatchQueue.main.async { [self] in
+        // Through the run loop, not DispatchQueue.main: an alert opened from
+        // a main-queue block holds that queue while the app still answers.
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) { [self] in
             queue.async { [self] in pingedAt = nil }
         }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 
     private func sample() {

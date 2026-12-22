@@ -636,7 +636,10 @@ final class MeetMouseDelegate: NSObject, NSApplicationDelegate {
     let liveSession = LiveSessionViewModel()
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard liveSession.isLive, !liveSession.isDemo else { return .terminateNow }
+        guard liveSession.isLive, !liveSession.isDemo else {
+            // Quit right after Stop: the last words may still be on their way.
+            return liveSession.finalWordsPending ? quitAfterFinalWords(sender) : .terminateNow
+        }
         let alert = NSAlert()
         alert.messageText = "Stop and save this meeting before quitting?"
         alert.informativeText = "MeetMouse is still listening. Quitting now saves the transcript and ends coaching. You can generate AI notes later from Meetings."
@@ -651,7 +654,11 @@ final class MeetMouseDelegate: NSObject, NSApplicationDelegate {
             warning.runModal()
             return .terminateCancel
         }
-        // Saved already; a moment more puts the last words in the file.
+        return quitAfterFinalWords(sender)
+    }
+
+    /// Saved already; a moment more puts the last words in the file.
+    private func quitAfterFinalWords(_ sender: NSApplication) -> NSApplication.TerminateReply {
         Task { @MainActor in
             await liveSession.waitForFinalWords()
             sender.reply(toApplicationShouldTerminate: true)
