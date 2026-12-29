@@ -145,7 +145,7 @@ struct SessionDetailView: View {
             Button("Delete meeting", role: .destructive) { deleteMeeting() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This permanently deletes the local transcript, notes, and saved chat. Shared links stay active; manage them in Meetings → Shared links. If you shared it with your team, its copy on the team page is removed.")
+            Text("This permanently deletes the local transcript, notes, and saved chat. Shared links stay active; manage them in Meetings → Shared links. MeetMouse also removes the team copy and retries when offline.")
         }
         .alert("Couldn't delete meeting", isPresented: Binding(
             get: { deleteError != nil },
@@ -263,7 +263,6 @@ struct SessionDetailView: View {
         guard !meetingIsBusy else { return }
         do {
             try TranscriptStore.deleteMeeting(at: url)
-            TeamSpace.shared.meetingDeleted(url)
             onClose()
         } catch {
             deleteError = "Some files couldn't be removed. Please try again. \(error.localizedDescription)"
@@ -524,11 +523,15 @@ struct SessionDetailView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 if showingSharePrompt { sharePromptCard }
-                if review?.hasShareableMeetingNotes != true && !editingNotes {
+                if review?.hasShareableMeetingNotes != true && !editingNotes && !reviewInProgress {
                     Text("Click Share notes to generate meeting notes and create your private link. Your transcript and coaching stay private.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                if editingNotes {
+                if reviewInProgress, let draft = reviewRevision {
+                    Label("Draft · Checking speakers", systemImage: "person.wave.2")
+                        .font(.callout).foregroundStyle(.secondary)
+                    MeetingReviewView(review: draft)
+                } else if editingNotes {
                     notesEditor
                 } else if let review {
                     notesToolbar
@@ -556,7 +559,7 @@ struct SessionDetailView: View {
                     HStack(spacing: 8) {
                         if regenerating || reviewInProgress {
                             ProgressView().controlSize(.small)
-                            Text("Writing meeting notes with AI…")
+                            Text(reviewInProgress && reviewRevision != nil ? "Verifying speaker names…" : "Writing meeting notes with AI…")
                                 .font(Dorado.roboto(13)).foregroundStyle(Dorado.grey600)
                         } else {
                             Button {

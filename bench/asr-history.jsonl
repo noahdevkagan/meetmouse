@@ -154,3 +154,4 @@
 {"corpus": "synthetic-hard", "combined": {"refWords": 288, "hypWords": 286, "errors": 12, "rate": 0.0417}, "utterances": 4, "commit": "9f9cd68", "date": "2026-11-12T02:13:24Z"}
 {"corpus": "synthetic-hard", "combined": {"refWords": 288, "hypWords": 285, "errors": 12, "rate": 0.0417}, "utterances": 4, "commit": "cd282c4", "date": "2026-11-11T23:43:56Z"}
 {"corpus": "synthetic-hard", "combined": {"refWords": 288, "hypWords": 286, "errors": 10, "rate": 0.0347}, "utterances": 4, "commit": "1811baf", "date": "2026-11-12T02:48:14Z"}
+{"corpus": "synthetic-hard", "combined": {"refWords": 288, "hypWords": 286, "errors": 10, "rate": 0.0347}, "utterances": 13, "commit": "b29c569", "date": "2026-12-15T18:15:12Z"}

@@ -10,6 +10,11 @@ SRC=MeetingCoach/MeetingCoach
 OUT=tests/session/.build
 mkdir -p "$OUT"
 swiftc -O -o "$OUT/sessioncheck" \
+  tests/session/team-deletion.swift \
+  "$SRC/Models/TeamSpace.swift" \
+  "$SRC/Models/WebSharing.swift" \
+  "$SRC/Views/TeamViews.swift" \
+  "$SRC/Views/Dorado.swift" \
   tests/session/main.swift \
   tests/session/visual-speakers.swift \
   tests/session/stubs.swift \
@@ -62,6 +67,7 @@ swiftc -O -o "$OUT/sessioncheck" \
   "$SRC/Models/UsageGate.swift" \
   "$SRC/Models/ReferralLink.swift" \
   "$SRC/Models/TranscriptSearch.swift" \
+  "$SRC/Models/SessionCheckpoint.swift" \
   "$SRC/Models/TranscriptStore.swift" \
   "$SRC/Models/MeetingNotesFile.swift" \
   "$SRC"/Engine/Signals/*.swift

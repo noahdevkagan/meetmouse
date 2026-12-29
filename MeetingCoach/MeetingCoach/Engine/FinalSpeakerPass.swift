@@ -15,7 +15,7 @@ struct SpeakerSegment: Sendable, Equatable {
 /// with several remote people it swaps their lines. Once the call is over
 /// the whole recording is available, so a clustering diarizer (FluidAudio's
 /// offline pipeline) goes over it once and the transcript is relabeled from
-/// that before it is saved and before notes are written.
+/// that before the notes are finalized.
 ///
 /// This file is the part with no model in it: mapping the offline pass's
 /// anonymous clusters onto the names the live call already carries, and the
@@ -38,7 +38,7 @@ enum FinalSpeakerPass {
     static let minSeconds: TimeInterval = 45
 
     /// How long notes wait for the pass before going ahead with live labels.
-    /// The pass still finishes and relabels the saved transcript after that.
+    /// An expired pass cannot change speakers after the notes are published.
     static let notesWaitSeconds: TimeInterval = 300
 
     /// A span from the offline pass: `cluster` is an arbitrary id that only

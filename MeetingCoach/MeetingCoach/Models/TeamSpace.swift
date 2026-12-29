@@ -162,6 +162,41 @@ struct TeamMembership: Codable, Equatable, Sendable {
     /// Meetings whose notes are written and waiting out the hold before
     /// they go to the team page: session file → when they share.
     var pending: [String: Date]? = nil
+    /// Remember a PUT before sending it. A lost response can still leave
+    /// a copy online. Note IDs are deterministic for this team and file.
+    var attemptedUploads: Set<String>? = nil
+    var pendingRemovals: [String: String]? = nil
+
+    mutating func beginUpload(_ file: String) throws {
+        guard pendingRemovals?[file] == nil else { throw TeamError.removalPending }
+        if attemptedUploads == nil { attemptedUploads = [] }
+        attemptedUploads?.insert(file)
+    }
+
+    mutating func uploaded(_ file: String, noteID: String) {
+        guard pendingRemovals?[file] == nil else { return }
+        shared[file] = noteID
+        attemptedUploads?.remove(file)
+        pending?[file] = nil
+        excluded?.removeAll { $0 == file }
+    }
+
+    mutating func meetingDeleted(_ file: String) {
+        pending?[file] = nil
+        guard shared[file] != nil || attemptedUploads?.contains(file) == true else { return }
+        keepPrivate(sessionFile: file)
+        if pendingRemovals == nil { pendingRemovals = [:] }
+        let id = shared[file] ?? noteID(forSessionFile: file)
+        pendingRemovals?[file] = id
+    }
+
+    mutating func removed(_ file: String, noteID: String) {
+        guard pendingRemovals?[file] == noteID || shared[file] == noteID else { return }
+        shared[file] = nil
+        pendingRemovals?[file] = nil
+        attemptedUploads?.remove(file)
+        keepPrivate(sessionFile: file)
+    }
 
     var sharesAutomatically: Bool { autoShare ?? true }
 
@@ -198,7 +233,7 @@ struct TeamMembership: Codable, Equatable, Sendable {
 
     /// Whether this meeting's notes should go to the team page on their own.
     func shouldAutoShare(sessionFile: String, sessionDate: Date?) -> Bool {
-        guard sharesAutomatically, shared[sessionFile] == nil,
+        guard sharesAutomatically, shared[sessionFile] == nil, pendingRemovals?[sessionFile] == nil,
               !(excluded ?? []).contains(sessionFile),
               let joinedAt, let sessionDate else { return false }
         // The file's date is its start, to the minute; allow a meeting that
@@ -273,6 +308,7 @@ struct TeamStore: Sendable {
 }
 
 enum TeamError: Error, LocalizedError, Equatable, Sendable {
+    case removalPending
     case invalidInvite
     case notFound
     case wrongLink
@@ -282,6 +318,8 @@ enum TeamError: Error, LocalizedError, Equatable, Sendable {
 
     var errorDescription: String? {
         switch self {
+        case .removalPending:
+            return "The team copy is being removed. Try again after removal finishes."
         case .invalidInvite:
             return "That doesn't look like a MeetMouse team invite link. Ask a teammate to copy it again from Settings or the team page."
         case .notFound:

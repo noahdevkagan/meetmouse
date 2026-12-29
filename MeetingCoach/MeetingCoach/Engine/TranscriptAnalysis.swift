@@ -165,8 +165,41 @@ enum TextAnalysis {
         sentences(text).contains { isQuestionSentence($0.text, questionMarked: $0.questionMarked) }
     }
 
+    /// Stricter than isQuestion for corrective nudges. ASR often puts a
+    /// question mark on a listener check or on the statement before it.
+    static func substantiveQuestion(_ sentence: (text: String, questionMarked: Bool)) -> Bool {
+        guard isQuestionSentence(sentence.text, questionMarked: sentence.questionMarked) else { return false }
+        let tokens = words(sentence.text)
+        guard tokens.count >= 2 else { return false }
+        let tags = ["right", "okay", "ok", "yeah", "you know", "isn't it", "don't you",
+                    "doesn't it", "aren't we", "you see", "you know what i mean"]
+        if isListenerCheck(sentence.text, tokens: tokens, tags: tags) { return false }
+        // A bare wh-starter is weak evidence without punctuation ("When
+        // we started ..."). Keep unpunctuated questions with inversion.
+        if !sentence.questionMarked, let first = tokens.first, whWords.contains(first) {
+            return tokens.dropFirst().prefix(3).contains(where: auxWords.contains)
+        }
+        return true
+    }
+
+    /// A trailing tag ("…, right?") is a listener check; the same word
+    /// closing a real question ("Is the pricing okay?") is not. Tokens drop
+    /// punctuation, so read the comma from the raw text. Without one, a
+    /// prefix that opens like a question (wh-word or inversion) wins.
+    private static func isListenerCheck(_ text: String, tokens: [String], tags: [String]) -> Bool {
+        let phrase = tokens.joined(separator: " ")
+        guard let tag = tags.first(where: { phrase == $0 || phrase.hasSuffix(" " + $0) }) else { return false }
+        let prefix = tokens.dropLast(tag.split(separator: " ").count)
+        guard let first = prefix.first else { return true }
+        if let comma = text.lastIndex(of: ","),
+           words(String(text[text.index(after: comma)...])).joined(separator: " ") == tag {
+            return true
+        }
+        return !(whWords.contains(first) || auxWords.contains(first))
+    }
+
     static func questionCount(_ text: String) -> Int {
-        sentences(text).filter { isQuestionSentence($0.text, questionMarked: $0.questionMarked) }.count
+        sentences(text).filter(substantiveQuestion).count
     }
 
     // MARK: Content words
