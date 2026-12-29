@@ -257,7 +257,9 @@ function serveApp(pathname) {
   }[pathname];
   if (!asset) return null;
   return response(asset[0], 200, {
-    "Cache-Control": "public, max-age=3600",
+    // Checked every load: a cached script against a newer page (and API)
+    // would break the app for up to an hour after each deploy.
+    "Cache-Control": "no-cache",
     "Content-Type": `${asset[1]}; charset=utf-8`,
   });
 }
