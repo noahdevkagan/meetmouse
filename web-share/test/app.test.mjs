@@ -298,3 +298,19 @@ test("/api/me says how long a lapsed account can still read", async t => {
   assert.equal(me.sync.write, false);
   assert.equal(me.sync.read_until, ended + 3 * DAY + 30 * DAY);
 });
+
+test("Rhino dictation payloads: text only, wrong kinds refused", () => {
+  // The JSON RhinoDictationPayload.encoded() writes (sorted keys, ISO dates).
+  const json = '{"app":"Notes","durationSec":4.2,"id":"A1","kind":"dictation","model":"parakeet","schemaVersion":1,'
+    + '"startedAt":"2026-12-01T10:00:00Z","text":"Send the draft\\nto Alex on Friday","wordCount":7}';
+  const dictation = core.dictationFromPayload("item", json);
+  assert.equal(dictation.text, "Send the draft\nto Alex on Friday");
+  assert.equal(dictation.app, "Notes");
+  assert.equal(dictation.wordCount, 7);
+  assert.equal(dictation.startedAt.toISOString(), "2026-12-01T10:00:00.000Z");
+  assert.equal(core.dictationMatches(dictation, "friday NOTES"), true);
+  assert.equal(core.dictationMatches(dictation, "friday monday"), false);
+  assert.equal(core.dictationFromPayload("x", '{"kind":"dictation","text":"hi","startedAt":"nope"}').startedAt, null);
+  assert.throws(() => core.dictationFromPayload("x", '{"kind":"meeting","text":"hi"}'));
+  assert.throws(() => core.dictationFromPayload("x", '{"kind":"dictation","text":"  "}'));
+});

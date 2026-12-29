@@ -2943,3 +2943,12 @@ no SwiftUI environment.
   and regenerate only if the displayed transcript changes. This may cost a second request
   to the selected provider. The saved basic recap stays available until publication. After
   the existing five-minute timeout, cancel a late pass to keep notes and speakers consistent.
+
+## 2026-12-29: Dictations tab in the Sync web app
+
+- **Same key, other app name.** Both apps seal under one items key, with the app name in the AAD, so the
+  browser opens Rhino's items with the key it already has. No Worker change.
+- **Loaded only when opened.** Dictations are one small item each and can run to thousands, so they are
+  fetched the first time the tab opens, not with the meetings. Rows are drawn 200 at a time.
+- **A Rhino-only account opens on Dictations.** With no meetings and no team, the first load checks for
+  dictations and goes there instead of showing an empty Meetings list.

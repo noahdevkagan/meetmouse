@@ -31,8 +31,8 @@
     </section>
 
     <section id="signIn" class="card state" hidden>
-      <h1>Your meetings, in any browser</h1>
-      <p>Sign in with the email you use for Sync in MeetMouse.</p>
+      <h1>Your meetings and dictations, in any browser</h1>
+      <p>Sign in with the email you use for Sync in MeetMouse or Rhino.</p>
       <form id="emailForm" class="stack">
         <label for="emailInput">Email</label>
         <input id="emailInput" type="email" autocomplete="email" required placeholder="you@example.com">
@@ -50,7 +50,7 @@
 
     <section id="paywall" class="card state" hidden>
       <h1>Start Mouse+Rhino Sync</h1>
-      <p>Read every meeting from any browser, phone included. Encrypted on your Mac first, so we can't read it.</p>
+      <p>Read every meeting and dictation from any browser, phone included. Encrypted on your Mac first, so we can't read it.</p>
       <p id="paywallPrice" class="price"><strong>$5/month</strong>. Covers MeetMouse and Rhino.</p>
       <div class="row">
         <button id="checkoutMonthly" class="primary" type="button">Start Sync</button>
@@ -60,8 +60,8 @@
     </section>
 
     <section id="unlock" class="card state" hidden>
-      <h1>Unlock your meetings</h1>
-      <p>Your meetings are encrypted with a key only your Macs have. Give this browser the key one of two ways:</p>
+      <h1>Unlock Sync</h1>
+      <p>Your meetings and dictations are encrypted with a key only your Macs have. Give this browser the key one of two ways:</p>
       <ol class="steps">
         <li><strong>From your Mac:</strong> in MeetMouse, open Settings → Sync and click <em>Open on the web</em>, or scan its QR code with your phone.</li>
         <li><strong>Or type your recovery key</strong> (the one you saved when you turned on Sync):</li>
@@ -77,6 +77,7 @@
 
     <nav id="tabs" class="tabs" aria-label="Sections" hidden>
       <a id="tabMeetings" href="#" class="tab">Meetings</a>
+      <a id="tabDictations" href="#dictations" class="tab">Dictations</a>
       <a id="tabTeam" href="#team" class="tab">Team</a>
     </nav>
 
@@ -88,6 +89,17 @@
       </div>
       <p id="listStatus" class="status" role="status" aria-live="polite"></p>
       <ul id="meetings" class="meetings"></ul>
+    </section>
+
+    <section id="dictations" hidden>
+      <div class="list-head">
+        <h1>Dictations</h1>
+        <label for="dictationSearch" class="visually-hidden">Search dictations</label>
+        <input id="dictationSearch" type="search" placeholder="Search what you said" autocomplete="off">
+      </div>
+      <p id="dictationStatus" class="status" role="status" aria-live="polite"></p>
+      <ul id="dictationRows" class="meetings"></ul>
+      <button id="dictationMore" class="secondary more" type="button" hidden>Show older dictations</button>
     </section>
 
     <section id="team" hidden>

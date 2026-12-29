@@ -69,6 +69,13 @@ input { width: 100%; min-height: 44px; padding: 10px 12px; border: 1px solid var
 .meeting-title { min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .meeting-meta { flex: none; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
 
+.dictation { padding: 12px 18px 14px; }
+.dictation-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.dictation-head .meeting-meta { flex: 1; min-width: 0; }
+.dictation-text { margin: 4px 0 0; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.dictation-text.clamped { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.dictation .link-button { margin-top: 4px; }
+
 .note { overflow: hidden; }
 .hero { padding: 24px 28px; border-bottom: 1px solid var(--line); }
 .hero-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }

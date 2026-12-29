@@ -374,3 +374,30 @@ export function teamNoteMarkdown(note) {
   }
   return lines.join("\n") + "\n";
 }
+
+// ---- Rhino dictations ----------------------------------------------------
+
+/// RhinoDictationPayload (Rhino's Sync/SyncCore.swift) → what the page
+/// shows. Dictations are text only: no audio is ever uploaded.
+export function dictationFromPayload(id, json) {
+  const payload = JSON.parse(json);
+  if (payload?.kind !== "dictation" || typeof payload.text !== "string" || !payload.text.trim()) {
+    throw new Error("not a dictation");
+  }
+  const startedAt = new Date(payload.startedAt);
+  const text = payload.text.trim();
+  const app = typeof payload.app === "string" ? payload.app.trim() : "";
+  return {
+    id,
+    text,
+    app,
+    startedAt: Number.isNaN(startedAt.getTime()) ? null : startedAt,
+    wordCount: text.split(/\s+/).length,
+    searchText: `${text}\n${app}`.toLowerCase(),
+  };
+}
+
+/// Every word of the query, in any order, like the meeting search.
+export function dictationMatches(dictation, query) {
+  return query.toLowerCase().split(/\s+/).filter(Boolean).every(word => dictation.searchText.includes(word));
+}
