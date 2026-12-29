@@ -186,6 +186,33 @@ struct TeamTests {
         check((try? JSONDecoder().decode(TeamMembership.self, from: legacy))?.sharesAutomatically == true,
               "a membership file without the new fields still loads")
 
+        var deleting = membership
+        deleting.joinedAt = joined
+        _ = deleting.hold(sessionFile: "held.md", sessionDate: after, now: ready)
+        deleting.meetingDeleted("held.md")
+        check(deleting.pending?["held.md"] == nil && deleting.pendingRemovals == nil,
+              "deleting during hold cancels upload without a network request")
+        let sharedFile = "session_2026-08-01_15-30.md"
+        deleting.meetingDeleted(sharedFile)
+        try store.save(deleting)
+        check(store.load()?.pendingRemovals?[sharedFile] == noteID,
+              "deleting a shared meeting persists its removal across launches")
+        deleting.removed(sharedFile, noteID: noteID)
+        check(deleting.pendingRemovals?[sharedFile] == nil && deleting.shared[sharedFile] == nil
+              && deleting.isPrivate(sessionFile: sharedFile), "confirmed deletion retires the note ID")
+        let racing = "in-flight.md"
+        try deleting.beginUpload(racing)
+        let racingID = deleting.noteID(forSessionFile: racing)
+        deleting.meetingDeleted(racing)
+        deleting.uploaded(racing, noteID: racingID)
+        check(deleting.pendingRemovals?[racing] == racingID && deleting.shared[racing] == nil
+              && !deleting.shouldAutoShare(sessionFile: racing, sessionDate: after),
+              "DELETE survives a late successful PUT and cannot be reshared")
+        check((try? deleting.beginUpload(racing)) == nil, "no new PUT while removal is pending")
+        deleting.removed(racing, noteID: racingID)
+        check(deleting.attemptedUploads?.contains(racing) == false && deleting.pendingRemovals?.isEmpty == true,
+              "confirmed removal clears in-flight bookkeeping")
+
         store.archive(membership)
         store.clear()
         check(store.load() == nil, "leaving takes this Mac off the team")

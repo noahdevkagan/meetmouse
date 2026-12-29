@@ -22,7 +22,7 @@
 [01:16] Them: Okay. That could work for us.
 [01:20] You: Before I forget — what's your timeline for the annual renewal? Who else needs to sign off on it? And did you have a budget range in mind?
 [01:26] Them: Timeline's flexible on our end. Actually, how does pricing work for the annual plan?
-[01:31] You: So the way I usually frame it is that the annual plan really depends on which modules you end up adopting across the team.
+[01:31] You: Before we get into that, let me walk you through all the different modules our customers tend to adopt across their teams.
 [01:38] You: There's the core platform piece, then the analytics add-on, and the support tier obviously changes the number as well.
 [01:45] You: We also do implementation credits when teams commit early, which most of our customers end up using in the first quarter anyway.
 [01:52] Them: Okay, that makes sense. When could we see a proposal?
