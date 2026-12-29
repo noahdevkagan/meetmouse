@@ -209,6 +209,15 @@ async function boot() {
     showBanner(`Sync has ended. Everything synced stays readable${until ? ` until ${until}` : " for 30 days"}.`,
       "Restart Sync", () => checkout("monthly", "#bannerText"));
   }
+  // The last week of a trial. The server can't tell whether a card was added
+  // in the billing page, so the wording holds either way.
+  const daysLeft = state.me.renews_at ? (state.me.renews_at * 1000 - Date.now()) / 86_400_000 : null;
+  if (state.me.entitled && state.me.status === "trialing" && !state.me.cancel_at_period_end
+      && daysLeft !== null && daysLeft <= 7) {
+    const ends = new Date(state.me.renews_at * 1000).toLocaleDateString();
+    showBanner(`Your free trial ends ${ends}. To keep Sync, make sure there's a card on file.`,
+      "Open billing", () => checkout("monthly", "#bannerText"));
+  }
   if (state.pendingPair) {
     const problem = await redeemPairing();
     if (problem) return showUnlock(problem, true);
@@ -259,8 +268,8 @@ function showPaywall() {
   const price = document.createElement("strong");
   price.textContent = "$5/month";
   $("#paywallPrice").replaceChildren(price,
-    trial ? " after a 14-day free trial. Covers MeetMouse and Rhino." : ". Covers MeetMouse and Rhino.");
-  $("#checkoutMonthly").textContent = trial ? "Start free trial" : "Start Sync";
+    trial ? " after 30 days free. No card needed to start. Covers MeetMouse and Rhino." : ". Covers MeetMouse and Rhino.");
+  $("#checkoutMonthly").textContent = trial ? "Start 30 days free" : "Start Sync";
   show("#paywall");
 }
 

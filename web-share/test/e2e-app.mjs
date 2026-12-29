@@ -418,8 +418,8 @@ try {
   watch(freshPage);
   await signInPage(freshPage, "sam@example.com");
   await freshPage.waitForSelector("#paywall:not([hidden])");
-  assert.equal(await freshPage.textContent("#checkoutMonthly"), "Start free trial");
-  assert.match(await freshPage.textContent("#paywallPrice"), /14-day free trial/);
+  assert.equal(await freshPage.textContent("#checkoutMonthly"), "Start 30 days free");
+  assert.match(await freshPage.textContent("#paywallPrice"), /30 days free\. No card needed/);
   await freshPage.screenshot({ path: `${shots}paywall-1440.png`, fullPage: true });
   await fresh.close();
   await api("/api/auth/start", { method: "POST", body: { email: "lee@example.com", app: "meetmouse" } });
@@ -433,7 +433,16 @@ try {
   await signInPage(returningPage, "lee@example.com");
   await returningPage.waitForSelector("#paywall:not([hidden])");
   assert.equal(await returningPage.textContent("#checkoutMonthly"), "Start Sync");
-  assert.doesNotMatch(await returningPage.textContent("#paywall"), /trial/i);
+  assert.doesNotMatch(await returningPage.textContent("#paywall"), /trial|free|no card/i);
+  // A trial in its last week says so; one with weeks left doesn't.
+  for (const [days, shown] of [[5, true], [20, false]]) {
+    db.prepare("UPDATE subscriptions SET status = 'trialing', current_period_end = ? WHERE account_id = ?")
+      .run(Math.floor(Date.now() / 1000) + days * 86400, lee);
+    await returningPage.reload();
+    await returningPage.waitForSelector("#unlock:not([hidden])");
+    assert.equal(await returningPage.isVisible("#banner"), shown, `${days} days left`);
+    if (shown) assert.match(await returningPage.textContent("#banner"), /free trial ends .*card on file/);
+  }
   await returning.close();
 } finally {
   await browser.close();

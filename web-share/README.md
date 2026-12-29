@@ -94,7 +94,7 @@ grant, session) is stored only as a SHA-256 hash.
 | `POST /api/auth/exchange` `{grant, verifier, device?}` | App trades the grant for a session. `challenge` = base64url(SHA-256(verifier)), required for app return URLs. |
 | `POST /api/auth/logout` | Ends the session (and forgets its device). |
 | `GET /api/me` | `{email, entitled, plan, status, renews_at, cancel_at_period_end, founder, apps}`. What both apps call. |
-| `POST /api/billing/checkout` `{plan: monthly\|annual, founder?}` | Stripe Checkout URL: 14-day trial (first subscription only), card required. If the account already has a subscription Stripe may bill (active, trialing, past_due, incomplete), 409 with `{url, portal: true}`: the Portal instead. Idempotent per account for 10 minutes. |
+| `POST /api/billing/checkout` `{plan: monthly\|annual, founder?}` | Stripe Checkout URL: 30-day trial, no card (first subscription only; with no card at the end Stripe cancels it). A later subscription asks for a card and bills at once. If the account already has a subscription Stripe may bill (active, trialing, past_due, incomplete), 409 with `{url, portal: true}`: the Portal instead. Idempotent per account for 10 minutes. |
 | `POST /api/billing/portal` | Stripe Billing Portal URL. |
 | `POST /api/stripe/webhook` | Signed (`Stripe-Signature`, 5-minute tolerance). Handles `checkout.session.completed`, `customer.subscription.created/updated/deleted`, `invoice.payment_failed`. Duplicates are ignored; every subscription/invoice event re-fetches the subscription and applies Stripe's current state, so order doesn't matter. A completed Checkout cancels any other live subscription on the same customer. |
 

@@ -71,6 +71,8 @@ final class SyncManager {
     private(set) var messageIsError = false
     /// Uploads refused because Sync lapsed (reads still work for 30 days).
     private(set) var paused = false
+    /// Whether Checkout will give this account its free month.
+    private(set) var trialAvailable = true
     private(set) var lastSynced: Date?
     private(set) var pendingCount = 0
     /// Meetings whose current content is on the server (sidebar cloud icon).
@@ -300,6 +302,7 @@ final class SyncManager {
         do {
             let me = try await service.me(token: token)
             email = me.email
+            trialAvailable = me.trialAvailable ?? true
             guard me.entitled else {
                 if stage != .subscribe { stage = .subscribe }
                 return
@@ -909,7 +912,7 @@ struct SyncSettingsSection: View {
         switch sync.stage {
         case .off:
             Section("Mouse+Rhino Sync") {
-                Text("Back up your meetings and read them on any Mac or the web. Encrypted on this Mac first: we store only scrambled data we can't read. $5/month after a 14-day free trial, and it covers Rhino too.")
+                Text("Back up your meetings and read them on any Mac or the web. Encrypted on this Mac first: we store only scrambled data we can't read. 30 days free with no card, then $5/month, and it covers Rhino too.")
                     .font(.caption).foregroundStyle(.secondary)
                 // Prompts on every field: an empty field in a grouped form draws nothing.
                 TextField("Email", text: $emailText, prompt: Text("you@example.com"))
@@ -931,11 +934,13 @@ struct SyncSettingsSection: View {
                 statusLine
             }
         case .subscribe:
-            Section("Start your free trial") {
+            Section(sync.trialAvailable ? "Start your free 30 days" : "Restart Sync") {
                 LabeledContent("Signed in as") { Text(sync.email) }
-                Text("Sync is $5/month after 14 days free. Cancel any time in the billing page.")
+                Text(sync.trialAvailable
+                     ? "Free for 30 days, no card needed. After that Sync is $5/month if you add a card; if you don't, it just stops."
+                     : "Your free trial has been used. Sync is $5/month, starting today. Cancel any time in the billing page.")
                     .font(.caption).foregroundStyle(.secondary)
-                Button("Start free trial…") { sync.openCheckout() }
+                Button(sync.trialAvailable ? "Start 30 days free…" : "Subscribe…") { sync.openCheckout() }
                     .disabled(sync.busy)
                 if let team = TeamSpace.shared.membership {
                     Button("On \(team.teamName) from before Sync? Claim your free year") { sync.claimTeamYear() }

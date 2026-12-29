@@ -2954,3 +2954,12 @@ no SwiftUI environment.
   dictations and goes there instead of showing an empty Meetings list.
 - **One web app, named for both.** The page is branded "Mouse+Rhino Sync" and rhinovoice.app/app redirects
   to app.meetmouse.com. A second origin would mean a second session, key and deploy for the same data.
+
+## 2026-12-29: Sync trial is 30 days with no card
+
+- **Noah's call:** let people just use it. Was 14 days with a card up front.
+- **Stripe still runs the trial.** Checkout with `payment_method_collection=if_required` and
+  `missing_payment_method=cancel`: no card at day 30 means canceled, never billed, and the existing webhook
+  stops uploads and opens the 30-day read window. No timer of our own to get wrong.
+- **One trial per account.** Many trials will now end unpaid, so both Mac apps read `/api/me.trial_available`
+  and say "Restart Sync … starting today" instead of offering a trial Checkout won't give.
