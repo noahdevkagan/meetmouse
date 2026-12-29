@@ -7,6 +7,10 @@ to commit subjects since the previous tag.
 
 Keep bullets short and user-facing — what changed for *them*, not how.
 
+## Unreleased
+
+- Teams are part of Sync now: with Sync on, Create team works without a team license, your team follows you to a new Mac, and app.meetmouse.com has a Team tab with everyone's shared notes. A team license still starts a team without Sync, and if your team was already sharing notes before this update, each teammate can claim a free year of Sync in Settings → Sync.
+
 ## 0.41.0 — 2026-12-15
 
 - If MeetMouse quits unexpectedly or your Mac shuts down mid-call, the transcript is backed up every 30 seconds and shows up in Meetings as "Recovered" the next time you open the app. Recovered meetings stay private unless you share them.

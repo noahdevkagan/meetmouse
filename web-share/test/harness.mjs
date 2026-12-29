@@ -14,10 +14,13 @@ export async function loadWorker() {
   return module.default;
 }
 
-export function makeEnv() {
+/// `beforeMigration(db, file)` runs before each migration file, to seed
+/// rows a data migration reads (0007's team_grant_teams snapshot).
+export function makeEnv({ beforeMigration } = {}) {
   const db = new DatabaseSync(":memory:");
   const migrations = new URL("../migrations/", import.meta.url);
   for (const file of readdirSync(migrations).sort()) {
+    beforeMigration?.(db, file);
     db.exec(readFileSync(new URL(file, migrations), "utf8"));
   }
   const env = {

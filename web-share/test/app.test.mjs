@@ -82,6 +82,40 @@ test("envelope fingerprint matches SyncCrypto.envelopeFingerprint", async () => 
   assert.equal(await core.envelopeFingerprint(ENVELOPE), expected);
 });
 
+test("team item and team notes open like the Mac and the /t/ page (shared vectors)", async () => {
+  const { accessToken, noteID, notePayload, seal } = await import("./team-client.mjs");
+  // tests/sync/main.swift: the same payload, sorted keys, item id from "team:<id>".
+  const json = '{"apiBaseURL":"https:\\/\\/meetmouse.com\\/api\\/teams","kind":"team","memberID":"member-pat","memberName":"Pat","pageBaseURL":"https:\\/\\/meetmouse.com\\/t","schemaVersion":1,"secret":"KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio","teamID":"EXAMPLEteamSpace000001","teamName":"Example Co"}';
+  const synced = core.syncedFromPayload("t1tOfWgEBF4roNFJXtblog", json);
+  assert.equal(synced.kind, "team");
+  assert.equal(synced.team.name, "Example Co");
+  const secret = Buffer.alloc(32, 42);
+  assert.equal(core.teamInviteLink(synced.team),
+    `https://meetmouse.com/t/EXAMPLEteamSpace000001#${secret.toString("base64url")}`);
+  // A page base that isn't ours never makes it into an invite link.
+  const odd = core.syncedFromPayload("x", json.replace("meetmouse.com\\/t", "evil.example\\/t"));
+  assert.equal(odd.team.pageBaseURL, "https://meetmouse.com/t");
+  assert.throws(() => core.syncedFromPayload("x", json.replace("KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio", "short")));
+  assert.equal(core.syncedFromPayload("m", JSON.stringify({ kind: "meeting", markdown: "# x", fileName: "a.md" })).kind, "meeting");
+
+  // Keys match tests/team (test/teams.test.mjs vectors use secret 0x07…).
+  const keys = await core.teamKeys(Buffer.alloc(32, 7).toString("base64url"));
+  assert.equal(keys.token, "-yp-K4zAAXg4RfCUqqpRMp9ER9x3QCfdNjam1w7Fk3U");
+  assert.equal(keys.token, accessToken(Buffer.alloc(32, 7)));
+  const teamID = "EXAMPLEteamSpace000001";
+  const id = noteID(secret, "member-pat", "session_2026-12-01_10-00.md");
+  const sealed = seal(secret, teamID, id, notePayload("Pat", "Launch planning", "2026-12-01T10:00:00Z"));
+  const teamKeys = await core.teamKeys(secret.toString("base64url"));
+  const note = core.teamNoteFromPayload(id, await core.openTeamSealed(teamKeys.notesKey, teamID, id, sealed.nonce, sealed.ciphertext));
+  assert.equal(note.title, "Launch planning");
+  assert.equal(note.author, "Pat");
+  assert.equal(note.durationMin, 30);
+  assert.deepEqual(note.sections, [{ heading: "Decisions", bullets: ["Launch planning: ship on Friday"] }]);
+  assert.match(core.teamNoteMarkdown(note), /- \[ \] Send the deck/);
+  // Sealed for another note id (AAD), it doesn't open.
+  await assert.rejects(core.openTeamSealed(teamKeys.notesKey, teamID, "other", sealed.nonce, sealed.ciphertext));
+});
+
 test("meeting payload → list fields and sections", () => {
   const markdown = [
     "# MeetMouse Session — 2026-01-02_10-00",
