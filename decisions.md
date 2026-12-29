@@ -2952,3 +2952,5 @@ no SwiftUI environment.
   fetched the first time the tab opens, not with the meetings. Rows are drawn 200 at a time.
 - **A Rhino-only account opens on Dictations.** With no meetings and no team, the first load checks for
   dictations and goes there instead of showing an empty Meetings list.
+- **One web app, named for both.** The page is branded "Mouse+Rhino Sync" and rhinovoice.app/app redirects
+  to app.meetmouse.com. A second origin would mean a second session, key and deploy for the same data.

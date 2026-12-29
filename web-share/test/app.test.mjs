@@ -207,6 +207,11 @@ test("the app lives on its own origin with a strict CSP; meetmouse.com/app redir
     assert.equal(moved.status, 301, path);
     assert.equal(moved.headers.get("location"), `${APP_ORIGIN}/`);
   }
+  for (const path of ["/app", "/app/"]) {
+    const rhino = await req(path, { host: "https://rhinovoice.app" });
+    assert.equal(rhino.status, 301, `rhinovoice.app${path}`);
+    assert.equal(rhino.headers.get("location"), `${APP_ORIGIN}/`);
+  }
   // And the app page is not served on meetmouse.com.
   assert.notEqual((await req("/assets/app-v1.js")).status, 200);
 });

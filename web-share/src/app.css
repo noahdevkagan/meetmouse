@@ -19,7 +19,7 @@ body { margin: 0; color: var(--ink); background: var(--wash); font-family: -appl
 .shell { width: min(100% - 32px, 880px); margin: auto; padding: 20px 0 48px; }
 .topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
 .brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ink); font-size: 17px; font-weight: 650; text-decoration: none; }
-.mark { display: grid; width: 32px; height: 32px; place-items: center; border-radius: 9px; background: var(--green); color: #021414; font-size: 18px; font-weight: 700; }
+.mark { display: grid; min-width: 32px; padding: 0 7px; height: 32px; place-items: center; border-radius: 9px; background: var(--green); color: #021414; font-size: 14px; font-weight: 700; }
 .account { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .account-email { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

@@ -13,7 +13,7 @@ const APP = "meetmouse";
 const RHINO = "rhino";
 const DICTATION_PAGE = 200;   // rows drawn at a time
 const HOME = "/";
-const OFFLINE = "Couldn't reach MeetMouse. Try again.";
+const OFFLINE = "Couldn't reach Sync. Try again.";
 const $ = selector => document.querySelector(selector);
 const views = ["#loading", "#signIn", "#paywall", "#unlock", "#list", "#meeting", "#dictations", "#team", "#teamNote"];
 // Views reached once unlocked carry the Meetings / Dictations / Team tabs.
