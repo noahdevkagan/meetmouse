@@ -84,6 +84,25 @@ returnUrl=meetmouse://auth, challenge; take the code or handle meetmouse://auth?
 /api/auth/exchange; session in Keychain; checkout opens the returned URL (a 409 carries the
 Portal URL), then poll /api/me. Founder proof (TODO in `billing.js` `founderEligible`).
 
+## Current state (2026-12-14): five audit fixes
+
+Implemented in this workspace. Original plan and outcomes:
+1. Protect live transcripts. The first words start 30-second local backups, recovered
+   once at next launch. Quit offers Keep listening or Stop, save and quit.
+2. Tighten question nudges. Exclude listener checks and suppress long-answer warnings
+   when the reply contains direct, specific or on-topic evidence.
+3. Wait for remote speech. Defer sensitive monitors before they consume cooldowns.
+4. Remove team copies for either local delete path. Cancel holds, wait for uploads
+   and retry pending removals on the active team across restarts.
+5. Overlap notes with the speaker check. Show an in-memory draft and make a second
+   request only if the displayed transcript changes before publication.
+
+Debug build succeeded. A separate process test terminated a synthetic capture after
+autosave and recovered 1,800 turns once. Regression tests use a simulated team server
+and AI responses. Before release, run the hardware call matrix, exercise both choices
+in the Quit alert during a test call and measure time to first draft and final notes
+on real hardware. No release requested.
+
 ## Current state (2026-12-03): team license customer can't create a team (branch claude/wonderful-edison-jonq2v)
 
 The first team customer bought on 2026-11-26, found his code on /team-thanks, and still reports

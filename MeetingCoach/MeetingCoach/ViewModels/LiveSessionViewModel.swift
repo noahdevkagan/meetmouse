@@ -19,6 +19,11 @@ final class LiveSessionViewModel {
     /// In-flight recognizer text per speaker, rendered as a live pending
     /// line under the committed transcript. Cleared on emit/stop.
     var livePartials: [String: String] = [:]
+    @ObservationIgnored private var lastRemotePartial = Date.distantPast
+    /// When the current stretch of "remote speech pending" began. Steady
+    /// room tone or music can hold the far-side window open, so deferral
+    /// is capped instead of silencing turn-sensitive nudges all call.
+    @ObservationIgnored private var remotePendingSince: Date?
 
     /// Recognition activity for the compact overlay, not an audio-level meter.
     /// Expired by the view so silence cannot leave a speaker lit indefinitely.
@@ -178,6 +183,9 @@ final class LiveSessionViewModel {
     private var captureManager: AudioCaptureManager?
     private var captureStartTask: Task<Void, Never>?
     private var signalTickTask: Task<Void, Never>?
+    @ObservationIgnored static var recoveryDirectory = SessionCheckpoint.directory
+    @ObservationIgnored private var checkpoint: SessionCheckpoint?
+    @ObservationIgnored private var lastCheckpointAt = -Double.infinity
     private var timerTask: Task<Void, Never>?
     private var signalEngine: SignalEngine?
     private var dismissTask: Task<Void, Never>?
@@ -623,7 +631,7 @@ final class LiveSessionViewModel {
         captureManager = manager
 
         manager.onUtterance = { [weak self] utterance in
-            guard let self else { return }
+            guard let self, self.currentSessionID == sessionID else { return }
             self.insertUtterance(utterance)
             mclog("[VM] utterance #\(self.utterances.count): [\(utterance.speaker)] \(utterance.text.prefix(60))")
             // Evaluate on each new utterance for immediate talk-time detection
@@ -631,9 +639,19 @@ final class LiveSessionViewModel {
         }
 
         manager.onPartialText = { [weak self] speaker, text in
-            guard let self else { return }
+            guard let self, self.currentSessionID == sessionID else { return }
+            if speaker == "Them" { self.lastRemotePartial = text.isEmpty ? .distantPast : Date() }
             if text.isEmpty {
-                self.livePartials.removeValue(forKey: speaker)
+                let previous = self.livePartials.removeValue(forKey: speaker)
+                if speaker == "Them", previous != nil {
+                    // The commit and partial clear arrive in separate callbacks.
+                    // Recheck promptly once both have reached the main actor.
+                    Task { [weak self] in
+                        await Task.yield()
+                        guard let self, self.currentSessionID == sessionID else { return }
+                        self.runSignalEvaluation()
+                    }
+                }
             } else {
                 self.livePartials[speaker] = text
                 self.overlaySpeaker = speaker
@@ -999,10 +1017,8 @@ final class LiveSessionViewModel {
         finishAfterStop()
     }
 
-    /// After Stop: the whole-call speaker pass relabels the transcript, then
-    /// the notes are written from it. Auto-recap: every session ends with a
-    /// summary, no button. The no-model path gets the instant deterministic
-    /// review inside generateReview, so this never blocks on an engine.
+    /// Start the speaker check and notes together. Only verified notes
+    /// reach the file, title, and team sharing queue.
     private func finishAfterStop() {
         let settings = lastSettings, ollamaManager = lastOllamaManager
         guard !utterances.isEmpty, let manager = endedCaptureManager else {
@@ -1029,7 +1045,7 @@ final class LiveSessionViewModel {
         }
         let pass = Task { [weak self] in
             let finals = await manager.finalSpeakerPass()
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             guard self.sessionToken == generation else {
                 if !finals.isEmpty {
                     mclog("[VM] Final speaker pass finished after the next meeting started; saved transcript keeps its live labels")
@@ -1044,21 +1060,11 @@ final class LiveSessionViewModel {
             Task { [weak self] in await self?.releaseSessionModel(ended) }
             return
         }
-        // The notes spinner covers the speaker pass too.
-        isGeneratingSummary = true
-        Task { [weak self] in
+        let verification = Task {
             await Self.wait(for: pass, upTo: FinalSpeakerPass.notesWaitSeconds)
-            guard let self else { return }
-            guard self.sessionToken == generation else {
-                // The next meeting started first. This one's notes are
-                // written from its saved file instead of being dropped.
-                if let endedPath { NotesBackfill.enqueue(endedPath) }
-                self.runNotesBackfill()
-                return
-            }
-            self.isGeneratingSummary = false
-            self.generateReview(ollamaManager: ollamaManager, settings: settings)
+            if pass.isCancelled { manager.cancelFinalSpeakerPass() }
         }
+        generateReview(ollamaManager: ollamaManager, settings: settings, speakerPass: verification)
     }
 
     /// Wait for `task`, but no longer than `seconds`.
@@ -1072,7 +1078,11 @@ final class LiveSessionViewModel {
             }
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(seconds))
-                if !once.fired { once.fired = true; continuation.resume() }
+                if !once.fired {
+                    task.cancel() // a late relabel would invalidate the published notes
+                    once.fired = true
+                    continuation.resume()
+                }
             }
         }
     }
@@ -1199,6 +1209,11 @@ final class LiveSessionViewModel {
     }
 
     func deleteSession() {
+        do { try checkpoint?.discard() }
+        catch {
+            self.error = "Couldn’t delete the local backup. \(error.localizedDescription)"
+            return
+        }
         if let path = savedPath {
             do {
                 try TranscriptStore.deleteMeeting(at: URL(fileURLWithPath: path))
@@ -1255,6 +1270,8 @@ final class LiveSessionViewModel {
         languageTally = TranscriptLanguageDetector.Tally()
         sessionLanguageSwitched = false
         sessionStartDate = nil
+        checkpoint = nil
+        lastCheckpointAt = -.infinity
         nudges = []
         activeNudge = nil
         talkStats.reset()
@@ -1834,13 +1851,17 @@ final class LiveSessionViewModel {
     /// prompt both read these, so the first notes and a later Regenerate
     /// (which reads the file) see the same speakers.
     private func resolvedTurns() -> [Turn] {
+        var builder = TurnBuilder()
+        builder.rebuild(resolvedRows())
+        return builder.turns
+    }
+
+    private func resolvedRows() -> [Utterance] {
         var resolved = utterances
         for i in resolved.indices {
             resolved[i].speaker = displaySpeaker(resolved[i].speaker)
         }
-        var builder = TurnBuilder()
-        builder.rebuild(resolved)
-        return builder.turns
+        return resolved
     }
 
     /// Accept an LLM name suggestion — routes through the full rename path.
@@ -2099,7 +2120,12 @@ final class LiveSessionViewModel {
 
     // MARK: - Post-call review
 
-    func generateReview(ollamaManager: OllamaManager, settings: SettingsViewModel) {
+    private func reviewTranscript() -> String {
+        resolvedTurns().map { "\($0.speaker): \($0.text)" }.joined(separator: "\n")
+    }
+
+    func generateReview(ollamaManager: OllamaManager, settings: SettingsViewModel,
+                        speakerPass: Task<Void, Never>? = nil) {
         guard !isGeneratingSummary else { return }
         guard !utterances.isEmpty else {
             // An empty session still holds whatever it pinned.
@@ -2118,6 +2144,16 @@ final class LiveSessionViewModel {
         // if it were real would be the user's first review experience.
         // Mock mode also stays deterministic.
         if isDemo || settings.useMock {
+            if let speakerPass {
+                let token = sessionToken
+                Task {
+                    await speakerPass.value
+                    guard token == sessionToken else { return }
+                    isGeneratingSummary = false
+                    generateReview(ollamaManager: ollamaManager, settings: settings)
+                }
+                return
+            }
             let ended = sessionModelState
             sessionModelState = nil
             finishReview(instantReview(durationMinutes: durationMin))
@@ -2131,16 +2167,6 @@ final class LiveSessionViewModel {
         let pinnedModel = sessionModelState?.pinnedModel
         let generationID = UUID()
         reviewGenerationID = generationID
-
-        // Speaker-labeled TURNS, not raw utterances — the review has to
-        // attribute commitments and positions, which needs who-said-what,
-        // and the far side commits in 1-3 word fragments that read as
-        // noise line-by-line. Coalescing gives the model whole thoughts.
-        // Display names, not raw labels: in a one-on-one the model must see
-        // the guest's name, not "Them 1", to attribute owners.
-        let labeledTranscript = resolvedTurns()
-            .map { "\($0.speaker): \($0.text)" }
-            .joined(separator: "\n")
 
         let reviewNudges = nudges
         let reviewContext = self.reviewContext
@@ -2168,47 +2194,70 @@ final class LiveSessionViewModel {
                 return
             }
             let reviewModel = pinnedModel ?? settings.effectiveModel
-            if ready {
-                // Give a notes-only model the same ownership as a live model,
-                // so a replacing meeting can release it through the lifecycle.
-                if pinnedModel == nil {
-                    sessionModelState = .pinned(sessionModelState?.sessionID ?? UUID(), reviewModel)
-                }
-                // Built once the model is known: cloud and roomy local
-                // budgets carry the whole meeting instead of trimming it.
+            @MainActor func draft(from transcript: String) async throws -> String {
                 let (system, user) = PromptBuilder.buildPostCallReviewPrompt(
-                    nudges: reviewNudges,
-                    transcript: labeledTranscript,
-                    context: reviewContext,
-                    durationMinutes: durationMin,
-                    languageName: reviewLanguage,
+                    nudges: reviewNudges, transcript: transcript, context: reviewContext,
+                    durationMinutes: durationMin, languageName: reviewLanguage,
                     budget: ReviewBudget.forModel(reviewModel))
-                do {
-                    summary = try await Self.completeReview(reviewModel, system, user)
-                } catch {
-                    guard reviewGenerationID == generationID else {
-                        handOffNotes(path: notesPath, summary: nil)
-                        return
+                return try await Self.completeReview(reviewModel, system, user)
+            }
+
+            // Read after model startup: the speaker pass may already have
+            // finished. Compare displayed turns, not raw diarizer clusters.
+            var source = reviewTranscript()
+            do {
+                if ready {
+                    if pinnedModel == nil {
+                        sessionModelState = .pinned(sessionModelState?.sessionID ?? UUID(), reviewModel)
                     }
-                    // Anything but a setup problem may pass by itself (a busy
-                    // CLI, a usage limit, the network): retry without asking.
-                    if !ClaudeAccount.isSetupProblem(error.localizedDescription), let notesPath {
-                        NotesBackfill.enqueue(notesPath, justFailed: true)
-                        scheduleNotesRetries()
-                        reviewAIError = "\(error.localizedDescription) A basic recap is shown for now; MeetMouse will retry the AI notes automatically."
-                    } else {
-                        reviewAIError = "\(error.localizedDescription) A basic recap is shown; retry from the saved meeting."
-                    }
-                    mclog("[Review] AI unavailable; using instant review")
+                    summary = try await draft(from: source)
                 }
-            } else {
+                if let speakerPass, reviewGenerationID == generationID {
+                    if let summary, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       source == reviewTranscript() {
+                        // Read-only preview. Never persist or share this draft.
+                        meetingReview = MeetingReview.parse(llmText: summary, talkShare: talkStats.sessionShare)
+                    }
+                    await speakerPass.value
+                    if reviewGenerationID == generationID {
+                        meetingReview = nil
+                        let verified = reviewTranscript()
+                        if ready && source != verified {
+                            source = verified
+                            summary = nil
+                            summary = try await draft(from: source)
+                        }
+                    }
+                }
+            } catch {
+                await speakerPass?.value
+                guard reviewGenerationID == generationID else {
+                    handOffNotes(path: notesPath, summary: nil)
+                    return
+                }
+                if !ClaudeAccount.isSetupProblem(error.localizedDescription), let notesPath {
+                    NotesBackfill.enqueue(notesPath, justFailed: true)
+                    scheduleNotesRetries()
+                    reviewAIError = "\(error.localizedDescription) A basic recap is shown for now; MeetMouse will retry the AI notes automatically."
+                } else {
+                    reviewAIError = "\(error.localizedDescription) A basic recap is shown; retry from the saved meeting."
+                }
+                mclog("[Review] AI unavailable; using instant review")
+            }
+            guard reviewGenerationID == generationID else {
+                // A new meeting took over. If the saved speakers changed,
+                // hand off to the file-based retry instead of saving stale notes.
+                if let notesPath, let content = try? String(contentsOfFile: notesPath, encoding: .utf8),
+                   NotesBackfill.source(in: content)?.transcript != source {
+                    summary = nil
+                }
+                handOffNotes(path: notesPath, summary: summary)
+                return
+            }
+            if !ready {
                 reviewAIError = settings.availableModels.isEmpty
                     ? "A basic recap is shown. Set up AI notes to get full summaries and follow-ups."
                     : "The local AI model couldn't start, so a basic recap is shown. Try Regenerate from the saved meeting, or restart MeetMouse."
-            }
-            guard reviewGenerationID == generationID else {
-                handOffNotes(path: notesPath, summary: summary)
-                return
             }
             if let summary, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 finishReview(MeetingReview.parse(llmText: summary,
@@ -2236,7 +2285,7 @@ final class LiveSessionViewModel {
     /// being written. Finished notes are saved to its file; unfinished ones
     /// are queued and written from the file.
     private func handOffNotes(path: String?, summary: String?) {
-        guard let path else { return }
+        guard let path, FileManager.default.fileExists(atPath: path) else { return }
         if let summary, NotesBackfill.save(summary, toPath: path) {
             mclog("[Review] Notes finished after the next meeting started; saved to the file")
             return
@@ -2474,10 +2523,17 @@ final class LiveSessionViewModel {
     private func runSignalEvaluation() {
         guard var engine = signalEngine, !utterances.isEmpty else { return }
 
+        let rawPending = isLive && !isDemo && !micOnly &&
+            (captureManager?.remoteSpeechPending == true ||
+             (livePartials["Them"] != nil && Date().timeIntervalSince(lastRemotePartial) < 10))
+        let now = Date()
+        if rawPending { remotePendingSince = remotePendingSince ?? now } else { remotePendingSince = nil }
+        let remotePending = rawPending && now.timeIntervalSince(remotePendingSince ?? now) < 10
         let newNudges = engine.evaluate(
             utterances: utterances,
             elapsed: elapsedTime,
-            context: sessionContext
+            context: sessionContext,
+            remoteSpeechPending: remotePending
         )
         turns = engine.turns
         signalEngine = engine
@@ -2553,6 +2609,7 @@ final class LiveSessionViewModel {
         timerTask = Task { @MainActor [weak self] in
             while !Task.isCancelled, let self, self.isLive {
                 self.elapsedTime = Date().timeIntervalSince(start)
+                if self.elapsedTime - self.lastCheckpointAt >= 30 { self.checkpointSession() }
                 try? await Task.sleep(for: .seconds(1))
             }
         }
@@ -2595,25 +2652,34 @@ final class LiveSessionViewModel {
 
     // MARK: - Save session
 
-    private func saveSession() {
-        guard !utterances.isEmpty else { return }
+    func checkpointSession() {
+        guard isLive, !isDemo, let startedAt = sessionStartDate,
+              !utterances.isEmpty || !livePartials.isEmpty else { return }
+        lastCheckpointAt = elapsedTime
+        var rows = resolvedRows()
+        for (speaker, text) in livePartials where !text.trimmingCharacters(in: .whitespaces).isEmpty {
+            rows.append(Utterance(t: elapsedTime, speaker: displaySpeaker(speaker), text: text))
+        }
+        guard !rows.isEmpty else { return }
+        let title = meetingTitleProvider?() ?? Self.sessionTitle(context: sessionContext) ?? "Meeting"
+        let draft = sessionDocument(startedAt: startedAt, title: "Recovered — " + title, rows: rows)
+        let token = sessionToken
+        do {
+            if checkpoint == nil {
+                checkpoint = try SessionCheckpoint(in: Self.recoveryDirectory, startedAt: startedAt)
+            }
+            checkpoint?.write(draft) { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.isLive, self.sessionToken == token else { return }
+                    self.error = "Couldn’t update the local meeting backup. Check available disk space."
+                }
+            }
+        } catch {
+            self.error = "Couldn’t start the local meeting backup. Check available disk space."
+        }
+    }
 
-        let dir = AppSupport.sessionsDir
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        // Title precedence: the real meeting name (from the meeting's
-        // window title, via detection) beats the pre-call-derived
-        // "person · subject", which beats nothing (the sidebar's transcript
-        // heuristic fills that in later). The filename leads with the date
-        // — it's the sort key and is parsed for the session date — then
-        // carries the slugified title and participants so external tools
-        // can find a meeting by name.
-        let startedAt = sessionStartDate ?? Date().addingTimeInterval(-elapsedTime)
-        let title = meetingTitleProvider?() ?? Self.sessionTitle(context: sessionContext)
-        let participants = sessionParticipants()
-        let file = TranscriptStore.uniqueTranscriptFile(
-            in: dir, date: startedAt, title: title, participants: participants)
-
+    private func sessionDocument(startedAt: Date, title: String?, rows: [Utterance]) -> SessionCheckpoint.Document {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd_HH-mm"
         var lines: [String] = []
@@ -2622,9 +2688,9 @@ final class LiveSessionViewModel {
             lines.append("**Title:** \(title)")
         }
         lines.append("**Duration:** \(elapsedFormatted)")
-        lines.append("**Utterances:** \(utterances.count)")
+        lines.append("**Utterances:** \(rows.count)")
         lines.append("**Nudges:** \(nudges.count)")
-        lines.append("**Engine:** \(sessionEngineLabel ?? "unknown")")
+        lines.append("**Engine:** \(captureManager?.engineLabel ?? sessionEngineLabel ?? "unknown")")
         if sessionLanguage != nil {
             lines.append("**Language:** \(singleSessionLanguage?.rawValue ?? MeetingLanguageSelection.auto.rawValue)")
         }
@@ -2668,8 +2734,8 @@ final class LiveSessionViewModel {
         // tool's export. Turns keep one timestamp per thought; the pane
         // renders the same shape.
         lines.append("## Transcript")
-        lines.append(contentsOf: serializedTranscriptLines())
-        lines.append("")
+        let header = lines
+        lines = [""]
 
         // Nudges
         if !nudges.isEmpty {
@@ -2684,8 +2750,57 @@ final class LiveSessionViewModel {
             lines.append("")
         }
 
-        let content = lines.joined(separator: "\n")
-        try? content.write(to: file, atomically: true, encoding: .utf8)
+        return SessionCheckpoint.Document(header: header, rows: rows, footer: lines)
+    }
+
+    private func discardCheckpoint() {
+        do {
+            try checkpoint?.discard()
+            checkpoint = nil
+        } catch {
+            mclog("[Recovery] Could not remove draft: \(error.localizedDescription)")
+        }
+    }
+
+    private func saveSession() {
+        guard !utterances.isEmpty else {
+            discardCheckpoint()
+            return
+        }
+
+        let dir = AppSupport.sessionsDir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        // Title precedence: the real meeting name (from the meeting's
+        // window title, via detection) beats the pre-call-derived
+        // "person · subject", which beats nothing (the sidebar's transcript
+        // heuristic fills that in later). The filename leads with the date
+        // — it's the sort key and is parsed for the session date — then
+        // carries the slugified title and participants so external tools
+        // can find a meeting by name.
+        let startedAt = sessionStartDate ?? Date().addingTimeInterval(-elapsedTime)
+        let title = meetingTitleProvider?() ?? Self.sessionTitle(context: sessionContext)
+        let participants = sessionParticipants()
+        let file = TranscriptStore.uniqueTranscriptFile(
+            in: dir, date: startedAt, title: title, participants: participants)
+
+        let content = sessionDocument(startedAt: startedAt, title: title, rows: resolvedRows()).markdown
+        do {
+            try content.write(to: file, atomically: true, encoding: .utf8)
+        } catch {
+            do {
+                let backup = try checkpoint ?? SessionCheckpoint(in: Self.recoveryDirectory, startedAt: startedAt)
+                checkpoint = backup
+                let recovered = sessionDocument(startedAt: startedAt, title: "Recovered — " + (title ?? "Meeting"),
+                                                rows: resolvedRows())
+                try backup.saveFallback(recovered)
+                self.error = "Couldn’t save to the meetings folder. A local backup will be recovered at the next launch."
+            } catch {
+                self.error = "Couldn’t save the meeting or its backup. Copy the transcript before quitting."
+            }
+            return
+        }
+        discardCheckpoint()
         savedPath = file.path
         // Machine-readable twin: the .json sidecar + one index.jsonl line
         // that let external AI tools use the folder without parsing our
