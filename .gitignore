@@ -70,3 +70,6 @@ tests/claude-desktop/.build/
 
 tests/diarization/.build/
 tests/bleed/.build/
+
+# Sync web app e2e screenshots (web-share/test/e2e-app.mjs)
+web-share/screenshots/

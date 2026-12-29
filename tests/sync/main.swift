@@ -23,6 +23,21 @@ struct SyncTests {
         let id = SyncCrypto.itemID(accountKey: accountKey, app: "meetmouse",
                                    fileName: "2026-01-02T10-00_demo.md")
         check(id == "5Xvq7xibLB8LR49xYwt24A", "item id matches WebCrypto", id)
+        // Same vectors as web-share/test/app.test.mjs (the one-time pairing).
+        let secret = Data((0x40...0x5f).map { UInt8($0) })
+        let wrapped = try SyncCrypto.sealPairing(accountKey: accountKey, secret: secret,
+                                                 nonce: AES.GCM.Nonce(data: Data((0xa0...0xab).map { UInt8($0) })))
+        check(wrapped == "oKGio6SlpqeoqaqrtI9N3DNo2gUqMVLu_3-QptCQGG0z6s2GXIqzV0uYTyN2Hz3fSeQwweNpzWQTtrOn",
+              "pairing seals the items key under the one-time secret", wrapped)
+        let webApp = SyncCrypto.webAppBase(apiBase: URL(string: "https://meetmouse.com")!)
+        let pairing = SyncCrypto.webPairingURL(webApp: webApp, pairingID: "AAAAAAAAAAAAAAAAAAAAAA", secret: secret)
+        check(pairing?.absoluteString
+              == "https://app.meetmouse.com/#pair=AAAAAAAAAAAAAAAAAAAAAA.QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
+              "pairing link carries only the id and the secret", pairing?.absoluteString ?? "nil")
+        check(!(pairing?.absoluteString ?? "").contains("7aH-bMMP_JwPySR1KUpMoMtE2rNNGxQpdZUtXd8h4zE"),
+              "the items key is not in the link")
+        let local = SyncCrypto.webAppBase(apiBase: URL(string: "http://localhost:8787")!)
+        check(local.absoluteString == "http://localhost:8787", "a local Worker serves the web app itself")
         check(id.count == 22, "item id is 22 characters (the Worker's route shape)")
         check(SyncCrypto.itemID(accountKey: accountKey, app: "rhino", fileName: "2026-01-02T10-00_demo.md") != id,
               "the same file name in another app is another item")
@@ -69,6 +84,7 @@ struct SyncTests {
         // Recovery key text.
         let shown = RecoveryKey.format(recovery)
         check(shown.count == 39 && shown.split(separator: "-").count == 8, "recovery key shows as 8 groups of 4", shown)
+        check(shown == "CHJP-CSV8-D5N6-PV3D-DSQQ-0WBJ-EDT7-AXKQ", "recovery key text matches the web app's vector", shown)
         check(RecoveryKey.parse(shown) == recovery, "recovery key round trips")
         check(RecoveryKey.parse(shown.lowercased().replacingOccurrences(of: "-", with: " ")) == recovery,
               "lowercase with spaces still parses")
@@ -193,6 +209,20 @@ struct SyncTests {
         let evil = SyncMeetingPayload(fileName: "../../Library/x.md", markdown: "x")
         check(SyncRestore.decide(evil, existingFileNames: [], existingImportMarkers: [:]) == .unsafe,
               "a path outside the folder is refused")
+
+        // Key check before every pass (review fix: a 404 mid-sync is usually
+        // another Mac's Start over between its delete and its put).
+        check(SyncKeyCheck.decide(envelopeFingerprint: "a", localFingerprint: "a") == .current, "same envelope: keep syncing")
+        check(SyncKeyCheck.decide(envelopeFingerprint: "b", localFingerprint: "a") == .replaced,
+              "new envelope: straight to the recovery key step")
+        check(SyncKeyCheck.decide(envelopeFingerprint: nil, localFingerprint: "a") == .missing,
+              "no envelope (Start over in progress elsewhere): wait, don't create one")
+        check(SyncKeyCheck.decide(envelopeFingerprint: "a", localFingerprint: nil) == .replaced,
+              "no local fingerprint: the key here isn't the account's")
+        check(!SyncKeyCheck.mayCreateEnvelope(resetElsewherePending: true),
+              "setup never creates an envelope while a reset from elsewhere is pending")
+        check(SyncKeyCheck.mayCreateEnvelope(resetElsewherePending: false),
+              "first setup (or Set up again) creates one")
 
         if failed {
             print("SYNC GATE FAILED")

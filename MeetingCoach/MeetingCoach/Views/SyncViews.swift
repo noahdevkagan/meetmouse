@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage.CIFilterBuiltins
 import CryptoKit
 import SwiftUI
 
@@ -57,6 +58,9 @@ final class SyncManager {
         case subscribe
         case enterRecoveryKey
         case saveRecoveryKey(String)
+        /// Another device deleted the envelope (Start over). Wait for the
+        /// person: enter the new key, or set up again from this Mac.
+        case resetElsewhere
         case on
     }
 
@@ -77,6 +81,10 @@ final class SyncManager {
     /// `SyncCrypto.envelopeFingerprint` of the envelope the Keychain key
     /// belongs to.
     static let keyFingerprintKey = "syncKeyFingerprint"
+    /// Set when the envelope vanished or changed under a running Sync. While
+    /// set, setup never creates an envelope on its own (that would race the
+    /// device doing Start over); only "Set up again from this Mac" does.
+    static let resetElsewhereKey = "syncResetElsewhere"
     nonisolated static let app = "meetmouse"
     static let deviceName = Host.current().localizedName ?? "Mac"
 
@@ -140,6 +148,10 @@ final class SyncManager {
         let challenge = SyncCrypto.base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
         run {
             try await self.service.startSignIn(email: trimmed, challenge: challenge)
+            if trimmed != self.email {
+                // Another account: a reset seen on the old one says nothing here.
+                UserDefaults.standard.removeObject(forKey: Self.resetElsewhereKey)
+            }
             self.verifier = verifier
             self.email = trimmed
             UserDefaults.standard.set(trimmed, forKey: Self.emailKey)
@@ -195,6 +207,23 @@ final class SyncManager {
         run { await self.continueSetup() }
     }
 
+    /// "Sync was reset on another device": look again. Goes to the recovery
+    /// key step once that device has put its new envelope.
+    func checkAfterReset() {
+        run {
+            await self.continueSetup()
+            if self.stage == .resetElsewhere {
+                self.show("Sync isn't set up again yet. Finish on the other Mac, or set up again from this Mac.")
+            }
+        }
+    }
+
+    /// The explicit choice to make a new envelope from this Mac after a reset.
+    func setUpAgainAfterReset() {
+        UserDefaults.standard.removeObject(forKey: Self.resetElsewhereKey)
+        run { await self.continueSetup() }
+    }
+
     func enterRecoveryKey(_ text: String) {
         guard let recovery = RecoveryKey.parse(text) else {
             return show("That isn't a recovery key. It's 32 letters and numbers in groups of 4.", error: true)
@@ -229,6 +258,7 @@ final class SyncManager {
         run {
             try await self.service.deleteEverything(token: token)
             self.dropAccountKey()
+            UserDefaults.standard.removeObject(forKey: Self.resetElsewhereKey)
             await self.continueSetup()
         }
     }
@@ -264,6 +294,7 @@ final class SyncManager {
                 // from another account: it opens nothing on the server.
                 dropAccountKey()
             }
+            if envelope != nil { UserDefaults.standard.removeObject(forKey: Self.resetElsewhereKey) }
             let localKey = SyncKeychain.read(SyncKeychain.accountKeyAccount)
             switch (envelope, localKey) {
             case (.some, .some):
@@ -277,6 +308,11 @@ final class SyncManager {
                 }
             case (.some, .none):
                 stage = .enterRecoveryKey
+            case (.none, _) where !SyncKeyCheck.mayCreateEnvelope(
+                resetElsewherePending: UserDefaults.standard.bool(forKey: Self.resetElsewhereKey)):
+                // Reset on another Mac that hasn't put its new envelope yet
+                // (or never will). Making one here would race it.
+                stage = .resetElsewhere
             case (.none, _):
                 // First Mac on this account, or after Start over. A key left
                 // in Keychain can't be wrapped again without its old
@@ -367,6 +403,25 @@ final class SyncManager {
 
     private var accountKey: Data? { SyncKeychain.read(SyncKeychain.accountKeyAccount) }
 
+    /// A fresh one-time link to app.meetmouse.com that opens already
+    /// unlocked (see SyncCrypto.sealPairing). nil, with a message, on failure.
+    func makeWebPairingURL() async -> URL? {
+        guard let token, let accountKey else {
+            show("Sign in to Sync on this Mac first.", error: true)
+            return nil
+        }
+        let secret = SyncCrypto.randomBytes(count: 32)
+        do {
+            let wrapped = try SyncCrypto.sealPairing(accountKey: accountKey, secret: secret)
+            let id = try await service.createPairing(wrapped: wrapped, token: token)
+            return SyncCrypto.webPairingURL(webApp: SyncCrypto.webAppBase(apiBase: service.baseURL),
+                                            pairingID: id, secret: secret)
+        } catch {
+            show(Self.describe(error), error: true)
+            return nil
+        }
+    }
+
     private func startLoop() {
         loop?.cancel()
         loop = Task { [weak self] in
@@ -406,17 +461,23 @@ final class SyncManager {
         } catch {
             return true   // offline or a hiccup: the uploads will just retry
         }
-        if let envelope,
-           UserDefaults.standard.string(forKey: Self.keyFingerprintKey) == SyncCrypto.envelopeFingerprint(envelope) {
-            return true
-        }
+        let check = SyncKeyCheck.decide(
+            envelopeFingerprint: envelope.map(SyncCrypto.envelopeFingerprint),
+            localFingerprint: UserDefaults.standard.string(forKey: Self.keyFingerprintKey))
+        if check == .current { return true }
+        // Replaced or missing: the key here opens nothing new. Stop, and never
+        // make an envelope from here without the person asking (a missing one
+        // is usually another Mac's Start over between its delete and its put).
         dropAccountKey()
         UserDefaults.standard.set(false, forKey: Self.enabledKey)
-        stage = .off
-        show("Sync was reset from another Mac. Enter the new recovery key to keep syncing.", error: true)
-        // Its own task: this may be running inside the loop task, which
-        // turning on again cancels.
-        Task { @MainActor in await self.continueSetup() }
+        UserDefaults.standard.set(true, forKey: Self.resetElsewhereKey)
+        if check == .replaced {
+            stage = .enterRecoveryKey
+            show("Sync was reset on another Mac. Enter the new recovery key to keep syncing.", error: true)
+        } else {
+            stage = .resetElsewhere
+            show("Sync was reset on another Mac. Enter the new recovery key once it's set up there, or set up again from this Mac.", error: true)
+        }
         return false
     }
 
@@ -708,6 +769,9 @@ struct SyncSettingsSection: View {
     @State private var savedKey = false
     @State private var confirmingStartOver = false
     @State private var confirmingOff = false
+    @State private var confirmingSetUpAgain = false
+    @State private var showingQR = false
+    @State private var qrURL: URL?
 
     var body: some View {
         switch sync.stage {
@@ -766,6 +830,23 @@ struct SyncSettingsSection: View {
                     }
                 statusLine
             }
+        case .resetElsewhere:
+            Section("Sync was reset on another Mac") {
+                Text("Someone chose Start over on another Mac, so this Mac stopped syncing. Once it's set up there, enter the new recovery key here. Or set up again from this Mac, which replaces that setup and gives you a new recovery key.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Enter the new recovery key") { sync.checkAfterReset() }
+                    .disabled(sync.busy)
+                Button("Set up again from this Mac…") { confirmingSetUpAgain = true }
+                    .buttonStyle(.link)
+                    .confirmationDialog("Set up Sync again from this Mac?", isPresented: $confirmingSetUpAgain,
+                                        titleVisibility: .visible) {
+                        Button("Set up again") { sync.setUpAgainAfterReset() }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("If the other Mac is still setting up, wait for it and enter its recovery key instead. Two setups at once leave one Mac with a key that opens nothing.")
+                    }
+                statusLine
+            }
         case .saveRecoveryKey(let key):
             Section("Save your recovery key") {
                 Text("You need this to read your meetings on another Mac or on the web. We can't show it again or reset it, because we never have it.")
@@ -797,9 +878,42 @@ struct SyncSettingsSection: View {
                 } message: {
                     Text("This Mac stops uploading and downloading. Meetings already synced stay in your account.")
                 }
+                HStack {
+                    Button("Open on the web") {
+                        Task {
+                            if let url = await sync.makeWebPairingURL() { NSWorkspace.shared.open(url) }
+                        }
+                    }
+                    Button(showingQR ? "Hide QR code" : "Show QR code for your phone") {
+                        if showingQR {
+                            showingQR = false
+                            qrURL = nil
+                        } else {
+                            Task {
+                                // Each QR is a new one-time link.
+                                qrURL = await sync.makeWebPairingURL()
+                                showingQR = qrURL != nil
+                            }
+                        }
+                    }
+                }
+                if showingQR, let url = qrURL {
+                    PairingQRCode(text: url.absoluteString)
+                        .frame(maxWidth: .infinity)
+                    Text("Scan with your phone's camera to read your meetings there. The code works once, for 10 minutes, and only on a phone signed in to this account. It hides after a minute.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 statusLine
                 Text("Each meeting (notes, AI review, transcript) is encrypted on this Mac and uploaded when it ends; older meetings upload in the background. A cloud icon in the sidebar means a meeting is synced. Meetings you keep Private never sync, and making a synced meeting Private takes it out of Sync. Deleting a meeting here deletes it from Sync, not from your other Macs.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            .task(id: showingQR) {
+                guard showingQR else { return }
+                try? await Task.sleep(for: .seconds(60))
+                if !Task.isCancelled {
+                    showingQR = false
+                    qrURL = nil
+                }
             }
         }
     }
@@ -817,6 +931,34 @@ struct SyncSettingsSection: View {
                 .font(.caption)
                 .foregroundStyle(sync.messageIsError ? .red : .secondary)
         }
+    }
+}
+
+/// QR code for the web app's pairing link, drawn crisp at any size.
+struct PairingQRCode: View {
+    let text: String
+
+    var body: some View {
+        if let image = Self.image(for: text) {
+            Image(nsImage: image)
+                .interpolation(.none)
+                .resizable()
+                .frame(width: 180, height: 180)
+                .padding(8)
+                .background(Color.white)
+                .accessibilityLabel("QR code that opens your meetings on the web")
+        }
+    }
+
+    static func image(for text: String) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)) else { return nil }
+        let rep = NSCIImageRep(ciImage: output)
+        let image = NSImage(size: rep.size)
+        image.addRepresentation(rep)
+        return image
     }
 }
 

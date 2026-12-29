@@ -377,3 +377,47 @@ test("checkout body must be a JSON object (null, arrays and junk are 400)", asyn
   // An empty body still means the default (monthly) plan.
   assert.equal((await req("/api/billing/checkout", { method: "POST", session, body: "" })).status, 200);
 });
+
+test("lapse time counts from the move out of active, not from later updates", async t => {
+  const { signIn, deliver, me, db } = fixture(t);
+  const { session, accountID } = await signIn();
+  const base = Math.floor(Date.now() / 1000);
+  await deliver(event("customer.subscription.created", subscription(accountID, { status: "active" }), base - 100));
+  assert.equal(db.prepare("SELECT lapsed_at FROM subscriptions").get().lapsed_at, null);
+  await deliver(event("customer.subscription.deleted", subscription(accountID, { status: "canceled" }), base - 50));
+  assert.equal(db.prepare("SELECT lapsed_at FROM subscriptions").get().lapsed_at, base - 50);
+  // A later update to the ended subscription (metadata, a note) doesn't move it.
+  await deliver(event("customer.subscription.updated", subscription(accountID, { status: "canceled" }), base - 10));
+  assert.equal(db.prepare("SELECT lapsed_at FROM subscriptions").get().lapsed_at, base - 50);
+  assert.equal((await me(session)).sync.read_until, base - 50 + 30 * DAY);
+  // Live again: no lapse.
+  await deliver(event("customer.subscription.updated", subscription(accountID, { status: "active" }), base - 5));
+  assert.equal(db.prepare("SELECT lapsed_at FROM subscriptions").get().lapsed_at, null);
+});
+
+test("a checkout that never paid (incomplete_expired) gives no read window", async t => {
+  const { signIn, deliver, me } = fixture(t);
+  const { session, accountID } = await signIn();
+  const base = Math.floor(Date.now() / 1000);
+  await deliver(event("customer.subscription.created", subscription(accountID, { status: "incomplete" }), base - 100));
+  await deliver(event("customer.subscription.updated", subscription(accountID, { status: "incomplete_expired" }), base - 10));
+  const state = await me(session);
+  assert.equal(state.entitled, false);
+  assert.deepEqual(state.sync, { read: false, write: false, read_until: null });
+});
+
+test("from the web app, Checkout and the billing portal come back to app.meetmouse.com", async t => {
+  const { req, signIn, deliver, stripeCalls } = fixture(t);
+  const { session, accountID } = await signIn();
+  await req("/api/billing/checkout", { method: "POST", session, body: { plan: "monthly", returnTo: "web" } });
+  const { params } = stripeCalls.at(-1);
+  assert.equal(params.success_url, "https://app.meetmouse.com/?checkout=done");
+  assert.equal(params.cancel_url, "https://app.meetmouse.com/");
+  await deliver(event("customer.subscription.created", subscription(accountID, { status: "active" }),
+    Math.floor(Date.now() / 1000) - 10));
+  await req("/api/billing/portal", { method: "POST", session, body: { returnTo: "web" } });
+  assert.equal(stripeCalls.at(-1).params.return_url, "https://app.meetmouse.com/");
+  // From the Mac apps: the meetmouse.com done page, as before.
+  await req("/api/billing/portal", { method: "POST", session });
+  assert.equal(stripeCalls.at(-1).params.return_url, "https://meetmouse.com/billing/done");
+});

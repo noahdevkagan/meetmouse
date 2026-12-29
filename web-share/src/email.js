@@ -54,11 +54,13 @@ function escapeHTML(value) {
 
 export function signInEmail({ to, code, link, app }) {
   const product = app === "rhino" ? "Rhino" : "MeetMouse";
+  const where = app === "web" ? "on the page" : "in the app";
+  const device = app === "web" ? "in the browser" : "on the Mac";
   const subject = `${code} is your ${product} sign-in code`;
   const text = [
     `Your ${product} sign-in code is ${code}`,
     "",
-    "Type it in the app, or open this link on the Mac you're signing in on:",
+    `Type it ${where}, or open this link ${device} you're signing in on:`,
     link,
     "",
     "The code and link work once and expire in 15 minutes.",
@@ -67,7 +69,7 @@ export function signInEmail({ to, code, link, app }) {
   const html = `<!doctype html><html><body style="font-family:-apple-system,system-ui,sans-serif;color:#1d1d1f">
 <p>Your ${product} sign-in code is</p>
 <p style="font-size:28px;font-weight:600;letter-spacing:4px">${escapeHTML(code)}</p>
-<p>Type it in the app, or <a href="${escapeHTML(link)}">sign in with this link</a> on the Mac you're signing in on.</p>
+<p>Type it ${where}, or <a href="${escapeHTML(link)}">sign in with this link</a> ${device} you're signing in on.</p>
 <p style="color:#6e6e73">The code and link work once and expire in 15 minutes. If you didn't ask to sign in, ignore this email.</p>
 </body></html>`;
   return { to, subject, text, html };

@@ -38,23 +38,54 @@ export function entitlement(subscription, now, env) {
 // READ_AFTER_LAPSE_DAYS so nobody loses their notes to a failed card.
 export const READ_AFTER_LAPSE_DAYS = 30;
 
+// Statuses Stripe can still bill or that grant Sync; leaving them is a lapse.
+export const LIVE_STATUSES = new Set(["active", "trialing", "past_due"]);
+
+const num = value => (value === null || value === undefined ? null : Number(value));
+
 /// When the account stopped being entitled (seconds), or null if it never
-/// had a subscription. Best estimate from what Stripe told us.
+/// had Sync (no subscription, or a first payment that never went through:
+/// incomplete / incomplete_expired get no read window).
+///   lapsed_at          set by the webhook on a real move out of a live
+///                      status, kept until the subscription is live again
+///   active / trialing  past the period end (lost renewal webhook):
+///                      period end + grace
+///   past_due           grace after the first failure (or the period end)
+///   canceled / unpaid  with no lapsed_at (rows from before it existed):
+///                      period end + grace
 export function lapsedAt(subscription, env) {
   if (!subscription) return null;
+  const stored = num(subscription.lapsed_at);
+  if (stored !== null) return stored;
   const grace = graceSeconds(env);
-  const candidates = [];
-  if (subscription.current_period_end !== null && subscription.current_period_end !== undefined) {
-    candidates.push(Number(subscription.current_period_end) + grace);
+  const periodEnd = num(subscription.current_period_end);
+  const pastDue = num(subscription.past_due_since);
+  switch (subscription.status) {
+    case "past_due": {
+      const ends = [pastDue, periodEnd].filter(value => value !== null).map(value => value + grace);
+      return ends.length ? Math.min(...ends) : null;
+    }
+    case "active":
+    case "trialing":
+    case "canceled":
+    case "unpaid":
+    case "paused":
+      return periodEnd === null ? null : periodEnd + grace;
+    default:
+      return null;
   }
-  if (subscription.past_due_since !== null && subscription.past_due_since !== undefined) {
-    candidates.push(Number(subscription.past_due_since) + grace);
-  }
-  // A canceled or unpaid row's last update is when that happened.
-  if (subscription.updated_at !== null && subscription.updated_at !== undefined) {
-    candidates.push(Number(subscription.updated_at));
-  }
-  return candidates.length ? Math.max(...candidates) : null;
+}
+
+/// lapsed_at to store when a subscription moves from `previous` to `status`
+/// (applySubscription). Live again → null; a fresh lapse → when it happened.
+export function nextLapsedAt(previous, status, time, env) {
+  if (LIVE_STATUSES.has(status)) return null;
+  if (num(previous?.lapsed_at) !== null) return num(previous.lapsed_at);
+  if (!previous || !LIVE_STATUSES.has(previous.status)) return null;
+  // A card that kept failing stopped Sync when the grace ran out, not when
+  // Stripe finally gave up.
+  const pastDue = previous.status === "past_due" ? num(previous.past_due_since) : null;
+  return pastDue === null ? time : Math.min(time, pastDue + graceSeconds(env));
 }
 
 /// { write, read } for the sync storage API.

@@ -125,6 +125,17 @@ struct SyncService: Sendable {
         _ = try await json("api/sync/key", method: "DELETE", token: token, expecting: [204])
     }
 
+    // MARK: One-time pairing
+
+    /// Parks the sealed items key for one fetch by a browser signed in to
+    /// this account (10 minutes). Returns the pairing id.
+    func createPairing(wrapped: String, token: String) async throws -> String {
+        struct Reply: Decodable { let id: String }
+        let data = try await json("api/sync/pairings", method: "POST", body: ["wrapped": wrapped],
+                                  token: token, expecting: [201])
+        return try JSONDecoder().decode(Reply.self, from: data).id
+    }
+
     // MARK: Items
 
     func putItem(_ blob: Data, app: String = "meetmouse", itemID: String, token: String) async throws -> PutResult {
