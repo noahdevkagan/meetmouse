@@ -27,6 +27,7 @@ final class AudioCaptureManager {
     var expectedParticipants: [String] = []
     var vocabulary: VocabularyNormalizer?
     var isMicOnly = false
+    var remoteSpeechPending = false
     var isAppleCall = false
     private(set) var stopped = false
     /// Mirrors the real manager's engine attribution (recorded into saved
