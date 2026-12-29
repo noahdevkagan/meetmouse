@@ -1961,6 +1961,7 @@ private struct SessionsSection: View {
                             }
                         }
                         Spacer(minLength: 0)
+                        SyncedBadge(url: item.url)
                     }
                     .padding(.horizontal, 10).padding(.vertical, 9)
                     .frame(maxWidth: .infinity, alignment: .leading)

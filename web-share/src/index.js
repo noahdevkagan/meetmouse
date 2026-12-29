@@ -11,6 +11,7 @@ import {
 import { handleTeam, isTeamPagePath, sweepExpiredTeamNotes, teamRoute } from "./teams.js";
 import { handleAccounts, sweepExpiredAuth } from "./accounts.js";
 import { handleBilling } from "./billing.js";
+import { handleSync } from "./sync.js";
 
 export { shareIDFromPath, sha256Base64URL, validateCreateBody } from "./core.js";
 
@@ -247,6 +248,12 @@ const accountPagePolicy = [
 
 const accountReply = {
   ...teamReply,
+  // Sealed sync items: opaque bytes, never sniffed or cached.
+  bytes: (body, headers = {}) => response(body, 200, {
+    "Cache-Control": "no-store",
+    "Content-Type": "application/octet-stream",
+    ...headers,
+  }),
   empty: (headers = {}) => response(null, 204, { "Cache-Control": "no-store", ...headers }),
   html: (body, status = 200, headers = {}) => response(body, status, {
     "Cache-Control": "no-store",
@@ -294,6 +301,8 @@ export default {
       if (account) return account;
       const billing = await handleBilling(request, env, url, accountReply);
       if (billing) return billing;
+      const sync = await handleSync(request, env, url, accountReply);
+      if (sync) return sync;
       // "Download free" buttons go through /get so new installs are
       // countable in Cloudflare analytics (Sparkle updates never hit it).
       if (request.method === "GET" && url.pathname === "/get") return redirect(await latestDMG());
@@ -308,7 +317,7 @@ export default {
       return error("Not found.", 404);
     } catch {
       const path = new URL(request.url).pathname;
-      if (/^\/(api\/(auth|me|billing|stripe)|auth|billing)(\/|$)/.test(path)) {
+      if (/^\/(api\/(auth|me|billing|stripe|sync)|auth|billing)(\/|$)/.test(path)) {
         return error("Something went wrong. Try again shortly.", 500);
       }
       // Never reflect thrown database/request details: ciphertext is opaque,
