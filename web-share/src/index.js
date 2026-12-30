@@ -9,6 +9,8 @@ import {
   appSumoUrl, landingHTML, latestDMG, recordReferralClick, referralCount, referralRoute, statusHTML,
 } from "./referrals.js";
 import { handleTeam, isTeamPagePath, sweepExpiredTeamNotes, teamRoute } from "./teams.js";
+import { handleAccounts, sweepExpiredAuth } from "./accounts.js";
+import { handleBilling } from "./billing.js";
 
 export { shareIDFromPath, sha256Base64URL, validateCreateBody } from "./core.js";
 
@@ -231,6 +233,37 @@ const teamReply = {
   empty: () => response(null, 204, { "Cache-Control": "no-store" }),
 };
 
+// Sign-in and billing pages: static HTML, inline style, no script; the only
+// form posts back to this origin.
+const accountPagePolicy = [
+  "default-src 'none'",
+  "style-src 'unsafe-inline'",
+  "base-uri 'none'",
+  "frame-ancestors 'none'",
+  // The sign-in form's 303 goes on to the app (meetmouse:// or rhino://) or
+  // the web app; Chrome checks form-action against every redirect hop.
+  "form-action 'self' meetmouse: rhino: https://meetmouse.com https://app.meetmouse.com",
+].join("; ");
+
+const accountReply = {
+  ...teamReply,
+  empty: (headers = {}) => response(null, 204, { "Cache-Control": "no-store", ...headers }),
+  html: (body, status = 200, headers = {}) => response(body, status, {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": accountPagePolicy,
+    "Content-Type": "text/html; charset=utf-8",
+    // With no-referrer, Chrome sends "Origin: null" on the link page's form
+    // POST and the login-CSRF check can't tell it from a forged one.
+    // same-origin still sends nothing to other sites.
+    "Referrer-Policy": "same-origin",
+    ...headers,
+  }),
+  redirect: (location, status = 302, headers = {}) => new Response(null, {
+    status,
+    headers: { ...securityHeaders, Location: location, "Cache-Control": "no-store", ...headers },
+  }),
+};
+
 export default {
   async fetch(request, env) {
     try {
@@ -257,6 +290,10 @@ export default {
         const handled = await handleTeam(team, request, env, url, teamReply);
         if (handled) return handled;
       }
+      const account = await handleAccounts(request, env, url, accountReply);
+      if (account) return account;
+      const billing = await handleBilling(request, env, url, accountReply);
+      if (billing) return billing;
       // "Download free" buttons go through /get so new installs are
       // countable in Cloudflare analytics (Sparkle updates never hit it).
       if (request.method === "GET" && url.pathname === "/get") return redirect(await latestDMG());
@@ -270,6 +307,10 @@ export default {
       if (id && request.method === "DELETE") return await revokeShare(request, id, env);
       return error("Not found.", 404);
     } catch {
+      const path = new URL(request.url).pathname;
+      if (/^\/(api\/(auth|me|billing|stripe)|auth|billing)(\/|$)/.test(path)) {
+        return error("Something went wrong. Try again shortly.", 500);
+      }
       // Never reflect thrown database/request details: ciphertext is opaque,
       // and operational errors do not belong in a public response.
       return error("Sharing is temporarily unavailable.", 500);
@@ -284,5 +325,6 @@ export default {
         .run(),
     );
     context.waitUntil(sweepExpiredTeamNotes(env, now));
+    context.waitUntil(sweepExpiredAuth(env, now));
   },
 };

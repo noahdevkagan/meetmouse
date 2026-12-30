@@ -78,3 +78,56 @@ against an in-memory database (needs Playwright; not part of `npm test`).
 Point a dev build at a local Worker with `MC_TEAM_API_BASE_URL` and
 `MC_TEAM_PAGE_BASE_URL`.
 
+
+## Sync accounts (Mouse+Rhino Sync)
+
+One $5/mo or $48/yr subscription covers MeetMouse and Rhino. Migration
+`0004_accounts.sql` adds `accounts`, `login_tokens`, `sessions`, `devices`,
+`subscriptions` and `stripe_events`. Every secret (link token, code, app
+grant, session) is stored only as a SHA-256 hash.
+
+| Route | What it does |
+|---|---|
+| `POST /api/auth/start` `{email, app, returnUrl?, challenge?}` | Emails a 6-digit code and a link. 5 per address per hour, 10/min per IP. |
+| `POST /api/auth/verify` `{email, code, device?}` | Code → `{session}`. 15-minute expiry, single use, 5 attempts. |
+| `GET/POST /auth/link?t=` | Link page; the POST (a "Continue" click, so mail scanners can't burn it) redeems the token. With `meetmouse://` or `rhino://` as `returnUrl` it redirects there with `?grant=`; otherwise it sets the `mm_session` cookie. |
+| `POST /api/auth/exchange` `{grant, verifier, device?}` | App trades the grant for a session. `challenge` = base64url(SHA-256(verifier)), required for app return URLs. |
+| `POST /api/auth/logout` | Ends the session (and forgets its device). |
+| `GET /api/me` | `{email, entitled, plan, status, renews_at, cancel_at_period_end, founder, apps}`. What both apps call. |
+| `POST /api/billing/checkout` `{plan: monthly\|annual, founder?}` | Stripe Checkout URL: 14-day trial (first subscription only), card required. If the account already has a subscription Stripe may bill (active, trialing, past_due, incomplete), 409 with `{url, portal: true}`: the Portal instead. Idempotent per account for 10 minutes. |
+| `POST /api/billing/portal` | Stripe Billing Portal URL. |
+| `POST /api/stripe/webhook` | Signed (`Stripe-Signature`, 5-minute tolerance). Handles `checkout.session.completed`, `customer.subscription.created/updated/deleted`, `invoice.payment_failed`. Duplicates are ignored; every subscription/invoice event re-fetches the subscription and applies Stripe's current state, so order doesn't matter. A completed Checkout cancels any other live subscription on the same customer. |
+
+Apps send `Authorization: Bearer <session>`; the browser uses the cookie,
+and cookie POSTs must come from the same origin. So must the link page's
+POST (`Origin`/`Referer`, against login CSRF); the account pages send
+`Referrer-Policy: same-origin` so Chrome includes a real `Origin`.
+Any live, unexpired code for the address works (5 guesses each, shared);
+sign-in emails are capped at 5/hour per address per requester IP and
+30/hour per address. `node test/e2e-signin.mjs` (needs Playwright) checks in
+Chromium that the link page's CSP lets the 303 reach `meetmouse://`.
+
+**Entitled** = `trialing` or `active`, or `past_due` for `SYNC_GRACE_DAYS`
+(default 3) after the first failed payment. A period that ended more than
+the grace window ago never counts, in case a renewal webhook was lost.
+
+**Config.** Secrets: `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`,
+`SENDFOX_API_KEY` (SendFox token with `transactional:send`), optional
+`FOUNDER_EMAILS` (a secret, never a var: this repo is public). Vars:
+`STRIPE_PRICE_MONTHLY`, `STRIPE_PRICE_ANNUAL`, optional
+`STRIPE_FOUNDER_PROMO_ID` (dashboard or `wrangler.toml`; `keep_vars` stops a
+deploy wiping dashboard vars), plus `EMAIL_PROVIDER` (`sendfox`, the
+default, or `test`), `EMAIL_FROM` (on a domain verified in SendFox) and
+`PUBLIC_BASE_URL` in `wrangler.toml`. Sign-in mail goes to SendFox
+transactional (`POST /transactional/emails`) with `Idempotency-Key` = the
+login token id. Without
+them the routes answer 503. Live keys (`sk_live_`/`rk_live_`) are refused
+unless `STRIPE_LIVE = "true"`. The webhook endpoint in Stripe is
+`https://meetmouse.com/api/stripe/webhook` with the five events above.
+
+**Founders' price.** `{founder: true}` applies `STRIPE_FOUNDER_PROMO_ID`.
+Proving a prior $20 or AppSumo purchase server-side isn't possible yet, so
+only addresses in `FOUNDER_EMAILS` qualify (TODO in `billing.js`).
+
+`npm test` covers sign-in, signed webhook fixtures (Stripe API stubbed) and
+entitlement (`test/accounts.test.mjs`, `test/billing.test.mjs`).
