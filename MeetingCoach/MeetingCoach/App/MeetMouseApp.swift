@@ -471,10 +471,9 @@ struct MenuBarView: View {
             }
         }
 
-        Divider()
-        Toggle("Auto-detect meetings", isOn: $detection.isEnabled)
-        Toggle("Auto-start MeetMouse", isOn: $detection.autoStartEnabled)
-            .disabled(!detection.isEnabled)
+        // The auto-detect and auto-start switches live in Settings → Meeting
+        // detection only: next to "Start" and "Open" they read as three ways to
+        // start the app.
         Button(openShortcutEnabled
                && OpenWindowShortcut.shared.registrationError == nil
                ? "Open MeetMouse    ⌃⌘M" : "Open MeetMouse") {
@@ -482,18 +481,14 @@ struct MenuBarView: View {
             NSApp.activate(ignoringOtherApps: true)
         }
         Divider()
+        // One item either way. Free users get the unlock window (code box,
+        // $20, invite 2 friends) with the cursor in the code box.
         Button(FreeTier.shared.isUnlocked
                ? "Share MeetMouse with Friends…"
-               : "Get MeetMouse Unlimited for Free…") {
+               : "Unlock Unlimited Meetings…") {
             openWindow(id: "give")
+            if !FreeTier.shared.isUnlocked { FreeTier.shared.requestCodeFocus() }
             NSApp.activate(ignoringOtherApps: true)
-        }
-        if !FreeTier.shared.isUnlocked {
-            Button("Enter Unlock Code…") {
-                openWindow(id: "give")
-                FreeTier.shared.requestCodeFocus()
-                NSApp.activate(ignoringOtherApps: true)
-            }
         }
         Button("Send Feedback…") {
             openWindow(id: "feedback")
@@ -674,7 +669,7 @@ final class MeetMouseDelegate: NSObject, NSApplicationDelegate {
                 alert.messageText = ok ? "MeetMouse Unlimited is unlocked" : "That unlock link didn't work"
                 alert.informativeText = ok
                     ? "Record as many meetings as you like. Thanks for supporting MeetMouse."
-                    : "Open MeetMouse Unlimited from the menu bar and paste your code instead."
+                    : "Choose Unlock Unlimited Meetings in the menu bar and paste your code instead."
                 alert.runModal()
             }
         }

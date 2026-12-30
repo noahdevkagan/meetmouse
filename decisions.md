@@ -2782,3 +2782,7 @@ no SwiftUI environment.
   and regenerate only if the displayed transcript changes. This may cost a second request
   to the selected provider. The saved basic recap stays available until publication. After
   the existing five-minute timeout, cancel a late pass to keep notes and speakers consistent.
+
+## 2026-12-30: Menu bar loses the two detection switches and the second unlock item
+
+Owner asked for the menu to be cleaned up like Rhino's. "Start MeetMouse", "Auto-start MeetMouse" and "Open MeetMouse" sat together and read as three ways to start the app. The "Auto-detect meetings" and "Auto-start MeetMouse" switches now live only in Settings → Meeting detection, where they already were with their explanation. Free users get one unlock item, "Unlock Unlimited Meetings…", in place of "Get MeetMouse Unlimited for Free…" plus "Enter Unlock Code…"; it opens the same window with the cursor in the code box. "Check for Updates…" stays because support replies point people to it. The site's /thanks and /appsumo pages still name the old item and change with the release.
