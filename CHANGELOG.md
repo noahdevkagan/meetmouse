@@ -9,6 +9,7 @@ Keep bullets short and user-facing — what changed for *them*, not how.
 
 ## Unreleased
 
+- With Sync on in Rhino, app.meetmouse.com has a Dictations tab: everything you dictated, searchable, with a Copy button on each.
 - Teams are part of Sync now: with Sync on, Create team works without a team license, your team follows you to a new Mac, and app.meetmouse.com has a Team tab with everyone's shared notes. A team license still starts a team without Sync, and if your team was already sharing notes before this update, each teammate can claim a free year of Sync in Settings → Sync.
 
 ## 0.41.0 — 2026-12-15

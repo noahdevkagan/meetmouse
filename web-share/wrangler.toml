@@ -136,6 +136,15 @@ zone_name = "meetmouse.com"
 pattern = "meetmouse.com/app/*"
 zone_name = "meetmouse.com"
 
+# Rhino's address for the same web app: redirects to app.meetmouse.com.
+[[routes]]
+pattern = "rhinovoice.app/app"
+zone_name = "rhinovoice.app"
+
+[[routes]]
+pattern = "rhinovoice.app/app/*"
+zone_name = "rhinovoice.app"
+
 [[routes]]
 pattern = "meetmouse.com/auth/*"
 zone_name = "meetmouse.com"

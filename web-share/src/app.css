@@ -19,7 +19,7 @@ body { margin: 0; color: var(--ink); background: var(--wash); font-family: -appl
 .shell { width: min(100% - 32px, 880px); margin: auto; padding: 20px 0 48px; }
 .topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
 .brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ink); font-size: 17px; font-weight: 650; text-decoration: none; }
-.mark { display: grid; width: 32px; height: 32px; place-items: center; border-radius: 9px; background: var(--green); color: #021414; font-size: 18px; font-weight: 700; }
+.mark { display: grid; min-width: 32px; padding: 0 7px; height: 32px; place-items: center; border-radius: 9px; background: var(--green); color: #021414; font-size: 14px; font-weight: 700; }
 .account { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .account-email { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -68,6 +68,13 @@ input { width: 100%; min-height: 44px; padding: 10px 12px; border: 1px solid var
 .meeting-row:hover { background: var(--wash); }
 .meeting-title { min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .meeting-meta { flex: none; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+
+.dictation { padding: 12px 18px 14px; }
+.dictation-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.dictation-head .meeting-meta { flex: 1; min-width: 0; }
+.dictation-text { margin: 4px 0 0; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.dictation-text.clamped { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.dictation .link-button { margin-top: 4px; }
 
 .note { overflow: hidden; }
 .hero { padding: 24px 28px; border-bottom: 1px solid var(--line); }

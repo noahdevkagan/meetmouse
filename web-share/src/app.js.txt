@@ -4,18 +4,20 @@
 // items key, which lives only in this browser's IndexedDB as a
 // non-extractable CryptoKey. Read-only in v1.
 import {
-  WrongRecoveryKey, envelopeFingerprint, formatDuration, itemsKeyFromPairing, itemsKeyFromRecovery,
+  WrongRecoveryKey, dictationFromPayload, dictationMatches, envelopeFingerprint, formatDuration, itemsKeyFromPairing, itemsKeyFromRecovery,
   markdownBlocks, matches, openItem, openTeamSealed, pairingFromHash, parseRecoveryKey, parseTranscript,
   syncedFromPayload, teamInviteLink, teamKeys, teamNoteFromPayload, teamNoteMarkdown,
 } from "/assets/core-v1.js";
 
 const APP = "meetmouse";
+const RHINO = "rhino";
+const DICTATION_PAGE = 200;   // rows drawn at a time
 const HOME = "/";
-const OFFLINE = "Couldn't reach MeetMouse. Try again.";
+const OFFLINE = "Couldn't reach Sync. Try again.";
 const $ = selector => document.querySelector(selector);
-const views = ["#loading", "#signIn", "#paywall", "#unlock", "#list", "#meeting", "#team", "#teamNote"];
-// Views reached once unlocked carry the Meetings / Team tabs.
-const TABBED = new Set(["#list", "#meeting", "#team", "#teamNote"]);
+const views = ["#loading", "#signIn", "#paywall", "#unlock", "#list", "#meeting", "#dictations", "#team", "#teamNote"];
+// Views reached once unlocked carry the Meetings / Dictations / Team tabs.
+const TABBED = new Set(["#list", "#meeting", "#dictations", "#team", "#teamNote"]);
 
 const state = {
   me: null,
@@ -27,6 +29,12 @@ const state = {
   teams: new Map(),
   teamID: null,       // the team the Team tab shows
   loaded: false,
+  // Rhino's dictations, loaded the first time their tab opens.
+  dictations: new Map(),
+  dictationsLoaded: false,
+  dictationsLoading: null,
+  dictationsFailed: 0,
+  dictationsShown: DICTATION_PAGE,
   email: "",
   envelope: null,
   // Bumped whenever the key goes away (Lock, sign out, a new pairing):
@@ -41,7 +49,8 @@ function show(view) {
   for (const id of views) $(id).hidden = id !== view;
   $("#tabs").hidden = !TABBED.has(view);
   const onTeam = view === "#team" || view === "#teamNote";
-  for (const [tab, current] of [["#tabMeetings", !onTeam], ["#tabTeam", onTeam]]) {
+  const onDictations = view === "#dictations";
+  for (const [tab, current] of [["#tabMeetings", !onTeam && !onDictations], ["#tabDictations", onDictations], ["#tabTeam", onTeam]]) {
     if (current) $(tab).setAttribute("aria-current", "page");
     else $(tab).removeAttribute("aria-current");
   }
@@ -100,6 +109,13 @@ function clearSession() {
   state.teams.clear();
   state.teamID = null;
   state.loaded = false;
+  state.dictations.clear();
+  state.dictationsLoaded = false;
+  state.dictationsLoading = null;
+  state.dictationsFailed = 0;
+  state.dictationsShown = DICTATION_PAGE;
+  $("#dictationSearch").value = "";
+  $("#dictationRows").replaceChildren();
   $("#lockButton").hidden = true;
   $("#meetings").replaceChildren();
   $("#teamNotes").replaceChildren();
@@ -190,7 +206,7 @@ async function boot() {
   if (!access.read) return showPaywall();
   if (!state.me.entitled) {
     const until = access.read_until ? new Date(access.read_until * 1000).toLocaleDateString() : null;
-    showBanner(`Sync has ended. Your meetings stay readable${until ? ` until ${until}` : " for 30 days"}.`,
+    showBanner(`Sync has ended. Everything synced stays readable${until ? ` until ${until}` : " for 30 days"}.`,
       "Restart Sync", () => checkout("monthly", "#bannerText"));
   }
   if (state.pendingPair) {
@@ -274,7 +290,7 @@ async function unlockFromStore() {
   }
   if (!envelope) {
     await forgetKey();
-    return showUnlock("Sync isn't set up on a Mac yet. Turn it on in MeetMouse → Settings → Sync, then reload this page.",
+    return showUnlock("Sync isn't set up on a Mac yet. Turn it on in MeetMouse or Rhino → Settings → Sync, then reload this page.",
       false, { recovery: false });
   }
   const fingerprint = await envelopeFingerprint(envelope);
@@ -414,12 +430,12 @@ $("#signOutButton").addEventListener("click", async () => {
 
 // ---- Meetings -------------------------------------------------------------
 
-async function changedItems() {
+async function changedItems(app = APP) {
   const live = new Map();
   let since = 0;
   for (let page = 0; page < 200; page++) {
-    const response = await api(`/api/sync/changes?app=${APP}&since=${since}`);
-    if (!response.ok) throw new Error(await errorText(response, "Couldn't load your meetings."));
+    const response = await api(`/api/sync/changes?app=${app}&since=${since}`);
+    if (!response.ok) throw new Error(await errorText(response, app === RHINO ? "Couldn't load your dictations." : "Couldn't load your meetings."));
     const reply = await response.json();
     for (const item of reply.items) {
       if (item.deleted) live.delete(item.id);
@@ -439,11 +455,11 @@ function checkGeneration(generation) {
   if (generation !== state.generation) throw new Stale("stale");
 }
 
-async function sealedItem(item, generation) {
+async function sealedItem(item, generation, app = APP) {
   const cached = await getSealed(item.id).catch(() => null);
   checkGeneration(generation);
   if (cached && cached.version === item.version) return cached.bytes;
-  const response = await api(`/api/sync/items/${APP}/${item.id}`);
+  const response = await api(`/api/sync/items/${app}/${item.id}`);
   if (!response.ok) throw new Error("fetch failed");
   const bytes = new Uint8Array(await response.arrayBuffer());
   checkGeneration(generation);
@@ -679,6 +695,150 @@ function showMeeting(meeting) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 }
+
+// ---- Dictations (Rhino) ---------------------------------------------------
+//
+// The same account key seals both apps' items, so the key this browser
+// already has opens Rhino's too. One sealed item per dictation, text only.
+
+async function openDictation(item, key, generation) {
+  const bytes = await sealedItem(item, generation, RHINO);
+  try {
+    const dictation = dictationFromPayload(item.id, await openItem(bytes, key, RHINO, item.id));
+    checkGeneration(generation);
+    return dictation;
+  } catch (error) {
+    if (error instanceof Stale) throw error;
+    await deleteSealed(item.id).catch(() => null);
+    throw error;
+  }
+}
+
+async function loadDictations(generation) {
+  const key = state.key;
+  const items = await changedItems(RHINO);
+  checkGeneration(generation);
+  const queue = items.sort((a, b) => b.updated_at - a.updated_at);
+  let failed = 0;
+  let done = 0;
+  await Promise.all(Array.from({ length: Math.min(6, queue.length) }, async () => {
+    while (queue.length && generation === state.generation) {
+      const item = queue.shift();
+      try {
+        state.dictations.set(item.id, await openDictation(item, key, generation));
+      } catch (error) {
+        if (error instanceof Stale) return;
+        failed += 1;
+      }
+      done += 1;
+      if (done % 25 === 0 && generation === state.generation && !$("#dictations").hidden) renderDictations();
+    }
+  }));
+  checkGeneration(generation);
+  state.dictationsFailed = failed;
+  state.dictationsLoaded = true;
+}
+
+function ensureDictationsLoaded(generation) {
+  if (state.dictationsLoaded) return Promise.resolve();
+  if (!state.dictationsLoading) {
+    const loading = loadDictations(generation).finally(() => {
+      if (state.dictationsLoading === loading) state.dictationsLoading = null;
+    });
+    state.dictationsLoading = loading;
+  }
+  return state.dictationsLoading;
+}
+
+function dictationRow(dictation) {
+  const row = document.createElement("li");
+  row.className = "dictation";
+  const head = document.createElement("div");
+  head.className = "dictation-head";
+  const meta = document.createElement("span");
+  meta.className = "meeting-meta";
+  meta.textContent = [
+    dictation.startedAt ? `${dateFormat.format(dictation.startedAt)}, ${timeFormat.format(dictation.startedAt)}` : "",
+    dictation.app,
+    `${dictation.wordCount} word${dictation.wordCount === 1 ? "" : "s"}`,
+  ].filter(Boolean).join(" · ");
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "ghost";
+  copy.textContent = "Copy";
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(dictation.text);
+      copy.textContent = "Copied";
+    } catch {
+      copy.textContent = "Couldn't copy";
+    }
+    setTimeout(() => { copy.textContent = "Copy"; }, 1500);
+  });
+  head.append(meta, copy);
+  const text = document.createElement("p");
+  text.className = "dictation-text";
+  text.textContent = dictation.text;
+  row.append(head, text);
+  if (dictation.text.length > 400 || dictation.text.split("\n").length > 4) {
+    text.classList.add("clamped");
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "link-button";
+    more.textContent = "Show all";
+    more.setAttribute("aria-expanded", "false");
+    more.addEventListener("click", () => {
+      const open = !text.classList.toggle("clamped");
+      more.textContent = open ? "Show less" : "Show all";
+      more.setAttribute("aria-expanded", String(open));
+    });
+    row.append(more);
+  }
+  return row;
+}
+
+function renderDictations() {
+  const query = $("#dictationSearch").value.trim();
+  const found = [...state.dictations.values()]
+    .filter(dictation => !query || dictationMatches(dictation, query))
+    .sort((a, b) => (b.startedAt?.getTime() ?? 0) - (a.startedAt?.getTime() ?? 0));
+  $("#dictationRows").replaceChildren(...found.slice(0, state.dictationsShown).map(dictationRow));
+  $("#dictationMore").hidden = found.length <= state.dictationsShown;
+  if (!state.dictationsLoaded) return;
+  const failed = state.dictationsFailed;
+  if (failed) {
+    setStatus("#dictationStatus", `${failed} dictation${failed === 1 ? "" : "s"} couldn't be opened.`, true);
+  } else if (!state.dictations.size) {
+    setStatus("#dictationStatus", "No synced dictations yet. In Rhino on your Mac, open Settings → Sync and sign in with this email.");
+  } else if (query) {
+    setStatus("#dictationStatus", found.length ? `${found.length} match${found.length === 1 ? "" : "es"}` : "No dictations match that search.");
+  } else {
+    setStatus("#dictationStatus", "");
+  }
+}
+
+async function routeDictations(generation) {
+  show("#dictations");
+  renderDictations();
+  if (state.dictationsLoaded) return;
+  setStatus("#dictationStatus", "Decrypting your dictations…");
+  try {
+    await ensureDictationsLoaded(generation);
+  } catch (error) {
+    if (error instanceof Stale || generation !== state.generation) return;
+    return setStatus("#dictationStatus", error instanceof TypeError ? OFFLINE : error.message || OFFLINE, true);
+  }
+  if (generation === state.generation) renderDictations();
+}
+
+$("#dictationSearch").addEventListener("input", () => {
+  state.dictationsShown = DICTATION_PAGE;
+  renderDictations();
+});
+$("#dictationMore").addEventListener("click", () => {
+  state.dictationsShown += DICTATION_PAGE;
+  renderDictations();
+});
 
 // ---- Team space -----------------------------------------------------------
 //
@@ -970,8 +1130,16 @@ async function route() {
       return;
     }
     if (!ready || generation !== state.generation || !state.key) return;
+    // A Rhino-only account has no meetings: open on its dictations instead
+    // of an empty list. Only on the first load, so the Meetings tab works.
+    if (!location.hash && !state.meetings.size && !state.teams.size) {
+      await ensureDictationsLoaded(generation).catch(() => null);
+      if (generation !== state.generation || !state.key) return;
+      if (state.dictations.size && !location.hash) history.replaceState(null, "", "#dictations");
+    }
   }
   if (location.hash === "#team" || location.hash.startsWith("#team/")) return routeTeam(generation);
+  if (location.hash === "#dictations") return routeDictations(generation);
   const match = /^#m\/([A-Za-z0-9_-]{22})$/.exec(location.hash);
   const meeting = match && state.meetings.get(match[1]);
   if (meeting) return showMeeting(meeting);

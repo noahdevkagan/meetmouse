@@ -53,7 +53,7 @@ function escapeHTML(value) {
 }
 
 export function signInEmail({ to, code, link, app }) {
-  const product = app === "rhino" ? "Rhino" : "MeetMouse";
+  const product = app === "rhino" ? "Rhino" : app === "web" ? "Mouse+Rhino Sync" : "MeetMouse";
   const where = app === "web" ? "on the page" : "in the app";
   const device = app === "web" ? "in the browser" : "on the Mac";
   const subject = `${code} is your ${product} sign-in code`;

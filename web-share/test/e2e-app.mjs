@@ -31,12 +31,12 @@ const ENVELOPE = {
 };
 const RECOVERY_TEXT = "CHJP-CSV8-D5N6-PV3D-DSQQ-0WBJ-EDT7-AXKQ";
 const ITEMS_KEY = createHmac("sha256", ACCOUNT_KEY).update("meetmouse-sync-items-v1").digest();
-const itemID = file => createHmac("sha256", ACCOUNT_KEY).update(`meetmouse-sync-id-v1:meetmouse:${file}`)
+const itemID = (file, app = "meetmouse") => createHmac("sha256", ACCOUNT_KEY).update(`meetmouse-sync-id-v1:${app}:${file}`)
   .digest().subarray(0, 16).toString("base64url");
-function seal(id, text) {
+function seal(id, text, app = "meetmouse") {
   const nonce = Buffer.alloc(12, id.length);
   const cipher = createCipheriv("aes-256-gcm", ITEMS_KEY, nonce);
-  cipher.setAAD(Buffer.from(`meetmouse-sync-v1:meetmouse:${id}`));
+  cipher.setAAD(Buffer.from(`meetmouse-sync-v1:${app}:${id}`));
   return Buffer.concat([Buffer.from([1]), nonce, cipher.update(text), cipher.final(), cipher.getAuthTag()]);
 }
 
@@ -131,6 +131,21 @@ for (const meeting of MEETINGS) {
   const payload = JSON.stringify({ schemaVersion: 1, kind: "meeting", fileName: IMPORTED[0], markdown: IMPORTED[1], startedAt: IMPORTED[2] });
   assert.equal((await api(`/api/sync/items/meetmouse/${id}`, { method: "PUT", token: mac, raw: seal(id, payload) })).status, 201);
 }
+// Rhino dictations on the same account, sealed with the same key.
+const DICTATIONS = [
+  ["11111111-0000-0000-0000-000000000001", "Send the draft to Alex on Friday.", "2026-11-20T09:00:00Z", "Mail"],
+  ["11111111-0000-0000-0000-000000000002", "Remember to water the plants.", "2026-11-21T09:00:00Z", "Notes"],
+  ["11111111-0000-0000-0000-000000000003", `Long note. ${"This sentence repeats to fill the row. ".repeat(20)}`, "2026-11-22T09:00:00Z", null],
+];
+async function seedDictations(token) {
+  for (const [uuid, text, startedAt, app] of DICTATIONS) {
+    const id = itemID(uuid, "rhino");
+    const payload = JSON.stringify({ schemaVersion: 1, kind: "dictation", id: uuid, text, startedAt, durationSec: 5,
+      ...(app ? { app } : {}), wordCount: 1, model: "parakeet" });
+    assert.equal((await api(`/api/sync/items/rhino/${id}`, { method: "PUT", token, raw: seal(id, payload, "rhino") })).status, 201);
+  }
+}
+await seedDictations(mac);
 // A team space made from this Sync account, with notes teammates shared
 // (made-up), and the membership synced as a "team" item like the Mac does.
 const TEAM_ID = "EXAMPLEteamSpace000001";
@@ -261,6 +276,21 @@ try {
   await page.click("#inviteButton");
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()),
     `https://meetmouse.com/t/${TEAM_ID}#${TEAM_SECRET.toString("base64url")}`);
+  // Dictations tab: Rhino's items open with the same key, newest first.
+  await page.click("#tabDictations");
+  await page.waitForSelector("#dictationRows li:nth-child(3)");
+  const said = await page.$$eval("#dictationRows .dictation-text", nodes => nodes.map(node => node.textContent));
+  assert.deepEqual(said, DICTATIONS.map(entry => entry[1].trim()).reverse());
+  assert.match(await page.textContent("#dictationRows li:nth-child(2) .meeting-meta"), /· Notes · 5 words$/);
+  await page.screenshot({ path: `${shots}dictations-1440.png`, fullPage: true });
+  await page.click("#dictationRows li:nth-child(1) .link-button");
+  assert.equal(await page.$eval("#dictationRows li:nth-child(1) .dictation-text", node => node.scrollHeight > node.clientHeight + 1), false);
+  await page.click("#dictationRows li:nth-child(2) .ghost");
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "Remember to water the plants.");
+  await page.fill("#dictationSearch", "alex mail");
+  await page.waitForFunction(() => document.querySelectorAll("#dictationRows li").length === 1);
+  await page.fill("#dictationSearch", "");
+
   await page.click("#tabMeetings");
   await page.waitForSelector("#list:not([hidden])");
 
@@ -328,6 +358,12 @@ try {
   const overflow = await mobile.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   assert.ok(overflow <= 0, `no sideways scroll at 390 (${overflow}px)`);
   await mobile.screenshot({ path: `${shots}list-390.png`, fullPage: true });
+  await mobile.click("#tabDictations");
+  await mobile.waitForSelector("#dictationRows li:nth-child(3)");
+  assert.ok(await mobile.evaluate(() => document.documentElement.scrollWidth - window.innerWidth) <= 0, "no sideways scroll on dictations");
+  await mobile.screenshot({ path: `${shots}dictations-390.png`, fullPage: true });
+  await mobile.click("#tabMeetings");
+  await mobile.waitForSelector("#list:not([hidden])");
   await mobile.click("#meetings li:first-child a");
   await mobile.waitForSelector("#meeting:not([hidden])");
   assert.ok(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
@@ -354,6 +390,27 @@ try {
   assert.match(await mobile.textContent("#unlockStatus"), /expired or was already used/);
   assert.equal(await mobile.isVisible("#recoveryForm"), true);
   await phone.close();
+
+  // Rhino only: no meetings, so the app opens on the dictations; the
+  // Meetings tab still works and says it's empty.
+  await api("/api/auth/start", { method: "POST", body: { email: "rae@example.com", app: "rhino" } });
+  const { session: rhinoMac } = await (await api("/api/auth/verify", { method: "POST", body: { email: "rae@example.com", code: lastCode() } })).json();
+  db.prepare(`INSERT INTO subscriptions (account_id, status, current_period_end, updated_at) VALUES (?, 'active', ?, ?)`)
+    .run(db.prepare("SELECT id FROM accounts WHERE email = ?").get("rae@example.com").id, Math.floor(Date.now() / 1000) + 86400, Math.floor(Date.now() / 1000));
+  assert.equal((await api("/api/sync/key", { method: "PUT", token: rhinoMac, body: { envelope: ENVELOPE } })).status, 201);
+  await seedDictations(rhinoMac);
+  const rhinoOnly = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const rhinoPage = await rhinoOnly.newPage();
+  watch(rhinoPage);
+  await signInPage(rhinoPage, "rae@example.com");
+  await rhinoPage.waitForSelector("#unlock:not([hidden])");
+  await rhinoPage.fill("#recoveryInput", RECOVERY_TEXT);
+  await rhinoPage.click("#recoveryForm button[type=submit]");
+  await rhinoPage.waitForSelector("#dictations:not([hidden]) #dictationRows li:nth-child(3)");
+  await rhinoPage.click("#tabMeetings");
+  await rhinoPage.waitForSelector("#list:not([hidden])");
+  assert.match(await rhinoPage.textContent("#listStatus"), /No synced meetings yet/);
+  await rhinoOnly.close();
 
   // Paywall: a new account gets the trial; one that had Sync before doesn't.
   const fresh = await browser.newContext({ viewport: { width: 1440, height: 900 } });
