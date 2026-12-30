@@ -8,7 +8,7 @@
 import { authenticate, page, readJSON, webAppBase } from "./accounts.js";
 import { entitlement, LIVE_STATUSES, nextLapsedAt } from "./entitlement.js";
 
-export const TRIAL_DAYS = 14;
+export const TRIAL_DAYS = 30;
 export const SIGNATURE_TOLERANCE_SECONDS = 300;
 const STRIPE_API = "https://api.stripe.com/v1";
 
@@ -303,7 +303,9 @@ async function checkout(request, env, url, reply) {
     mode: "subscription",
     "line_items[0][price]": price,
     "line_items[0][quantity]": "1",
-    payment_method_collection: "always",
+    // No card to start a trial. Without a trial something is due today, so
+    // Stripe still asks for one.
+    payment_method_collection: "if_required",
     client_reference_id: account.accountID,
     "metadata[account_id]": account.accountID,
     "subscription_data[metadata][account_id]": account.accountID,
@@ -311,7 +313,12 @@ async function checkout(request, env, url, reply) {
     cancel_url: back.cancel,
   };
   // One free trial per account: someone who already had a subscription pays from day one.
-  if (!existing?.stripe_subscription_id) params["subscription_data[trial_period_days]"] = String(TRIAL_DAYS);
+  // A trial that ends with no card on file is canceled, never billed: the
+  // webhook then stops uploads and starts the 30-day read window.
+  if (!existing?.stripe_subscription_id) {
+    params["subscription_data[trial_period_days]"] = String(TRIAL_DAYS);
+    params["subscription_data[trial_settings][end_behavior][missing_payment_method]"] = "cancel";
+  }
   if (existing?.stripe_customer_id) params.customer = existing.stripe_customer_id;
   else params.customer_email = account.email;
   if (founder) {

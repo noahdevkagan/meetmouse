@@ -129,7 +129,7 @@ test("webhook rejects unsigned, forged and stale deliveries", async t => {
   assert.equal(db.prepare("SELECT count(*) AS n FROM subscriptions").get().n, 0);
 });
 
-test("checkout: 14-day trial, card required, account linked; then the webhook entitles both apps", async t => {
+test("checkout: 30-day trial, no card, account linked; then the webhook entitles both apps", async t => {
   const { req, signIn, deliver, me, stripeCalls, stripeObjects } = fixture(t);
   const { session, accountID } = await signIn();
   const checkout = await req("/api/billing/checkout", { method: "POST", session, body: { plan: "annual" } });
@@ -139,8 +139,9 @@ test("checkout: 14-day trial, card required, account linked; then the webhook en
   assert.equal(auth, "Bearer sk_test_fixture");
   assert.equal(params.mode, "subscription");
   assert.equal(params["line_items[0][price]"], "price_test_annual");
-  assert.equal(params["subscription_data[trial_period_days]"], "14");
-  assert.equal(params.payment_method_collection, "always");
+  assert.equal(params["subscription_data[trial_period_days]"], "30");
+  assert.equal(params.payment_method_collection, "if_required");
+  assert.equal(params["subscription_data[trial_settings][end_behavior][missing_payment_method]"], "cancel");
   assert.equal(params.client_reference_id, accountID);
   assert.equal(params["subscription_data[metadata][account_id]"], accountID);
   assert.equal(params.customer_email, "pat@example.com");
@@ -239,6 +240,7 @@ test("resubscribe: no second trial, same customer, and a late event about the ol
   await req("/api/billing/checkout", { method: "POST", session, body: { plan: "monthly" } });
   const { params } = stripeCalls.at(-1);
   assert.equal(params["subscription_data[trial_period_days]"], undefined);
+  assert.equal(params["subscription_data[trial_settings][end_behavior][missing_payment_method]"], undefined);
   assert.equal(params.customer, "cus_test_1");
   assert.equal(params.customer_email, undefined);
 

@@ -74,6 +74,7 @@ Push a `## X.Y.Z` section in CHANGELOG.md to `main` (commit "Changelog: X.Y.Z"):
 
 ## Conventions
 
+- Product principles live in `PRODUCT.md` (repo root, not `docs/`, which is the public site). Read it before a product or UI change; if a request conflicts with it, say so before building.
 - Local-first is non-negotiable: no telemetry. Network access is limited to explicit model/update downloads and user-enabled Claude account/Claude/OpenAI BYOK text inference. Keep keys in device-only Keychain; never weaken Ollama’s loopback restriction.
 - This repo is public: no real meeting content, participant names, personal emails or room codes in code, tests, fixtures or docs. Use made-up ones.
 - Signals reason over coalesced speaker *turns*, not raw ASR fragments (`Engine/TranscriptAnalysis.swift`).

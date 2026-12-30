@@ -71,6 +71,8 @@ final class SyncManager {
     private(set) var messageIsError = false
     /// Uploads refused because Sync lapsed (reads still work for 30 days).
     private(set) var paused = false
+    /// Whether Checkout will give this account its free month.
+    private(set) var trialAvailable = true
     private(set) var lastSynced: Date?
     private(set) var pendingCount = 0
     /// Meetings whose current content is on the server (sidebar cloud icon).
@@ -300,6 +302,7 @@ final class SyncManager {
         do {
             let me = try await service.me(token: token)
             email = me.email
+            trialAvailable = me.trialAvailable ?? true
             guard me.entitled else {
                 if stage != .subscribe { stage = .subscribe }
                 return
@@ -909,33 +912,44 @@ struct SyncSettingsSection: View {
         switch sync.stage {
         case .off:
             Section("Mouse+Rhino Sync") {
-                Text("Back up your meetings and read them on any Mac or the web. Encrypted on this Mac first: we store only scrambled data we can't read. $5/month after a 14-day free trial, and it covers Rhino too.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("Back up your meetings and read them on any Mac or the web. Encrypted on this Mac first: we store only scrambled data we can't read. 30 days free with no card, then $5/month, and it covers Rhino too.")
+                    .font(.callout)
                 // Prompts on every field: an empty field in a grouped form draws nothing.
-                TextField("Email", text: $emailText, prompt: Text("you@example.com"))
-                    .textContentType(.emailAddress)
-                    .onSubmit { sync.sendCode(to: emailText) }
+                LabeledContent("Email") {
+                    TextField("Email", text: $emailText, prompt: Text("you@example.com"))
+                        .textContentType(.emailAddress)
+                        .syncField()
+                        .onSubmit { sync.sendCode(to: emailText) }
+                }
                 Button("Turn on Sync") { sync.sendCode(to: emailText) }
+                    .buttonStyle(.borderedProminent).tint(Dorado.dollar)
                     .disabled(sync.busy)
                 statusLine
             }
         case .code:
             Section("Check your email") {
                 LabeledContent("Email") { Text(sync.email) }
-                TextField("Code", text: $code, prompt: Text("6-digit code"))
-                    .onSubmit { sync.verify(code: code) }
+                LabeledContent("Code") {
+                    TextField("Code", text: $code, prompt: Text("6-digit code"))
+                        .syncField()
+                        .onSubmit { sync.verify(code: code) }
+                }
                 Button("Continue") { sync.verify(code: code) }
+                    .buttonStyle(.borderedProminent).tint(Dorado.dollar)
                     .disabled(sync.busy)
                 Button("Use a different email") { sync.useDifferentEmail() }
                     .buttonStyle(.link)
                 statusLine
             }
         case .subscribe:
-            Section("Start your free trial") {
+            Section(sync.trialAvailable ? "Start your free 30 days" : "Restart Sync") {
                 LabeledContent("Signed in as") { Text(sync.email) }
-                Text("Sync is $5/month after 14 days free. Cancel any time in the billing page.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Button("Start free trial…") { sync.openCheckout() }
+                Text(sync.trialAvailable
+                     ? "Free for 30 days, no card needed. After that Sync is $5/month if you add a card; if you don't, it just stops."
+                     : "Your free trial has been used. Sync is $5/month, starting today. Cancel any time in the billing page.")
+                    .font(.callout)
+                Button(sync.trialAvailable ? "Start 30 days free…" : "Subscribe…") { sync.openCheckout() }
+                    .buttonStyle(.borderedProminent).tint(Dorado.dollar)
                     .disabled(sync.busy)
                 if let team = TeamSpace.shared.membership {
                     Button("On \(team.teamName) from before Sync? Claim your free year") { sync.claimTeamYear() }
@@ -949,12 +963,14 @@ struct SyncSettingsSection: View {
             }
         case .enterRecoveryKey:
             Section("Enter your recovery key") {
-                Text("Sync is already set up on another Mac. Type the recovery key you saved then; it unlocks your meetings on this Mac.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("Sync is already set up on this account (in Rhino or on another Mac). Type the recovery key you saved then; it unlocks your meetings on this Mac.")
+                    .font(.callout)
                 TextField("Recovery key", text: $recovery, prompt: Text("XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"))
                     .font(.system(.body, design: .monospaced))
+                    .syncField()
                     .onSubmit { sync.enterRecoveryKey(recovery) }
                 Button("Unlock") { sync.enterRecoveryKey(recovery) }
+                    .buttonStyle(.borderedProminent).tint(Dorado.dollar)
                     .disabled(sync.busy)
                 Button("Lost it? Start over…") { confirmingStartOver = true }
                     .buttonStyle(.link)
@@ -969,8 +985,9 @@ struct SyncSettingsSection: View {
         case .resetElsewhere:
             Section("Sync was reset on another Mac") {
                 Text("Someone chose Start over on another Mac, so this Mac stopped syncing. Once it's set up there, enter the new recovery key here. Or set up again from this Mac, which replaces that setup and gives you a new recovery key.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.callout)
                 Button("Enter the new recovery key") { sync.checkAfterReset() }
+                    .buttonStyle(.borderedProminent).tint(Dorado.dollar)
                     .disabled(sync.busy)
                 Button("Set up again from this Mac…") { confirmingSetUpAgain = true }
                     .buttonStyle(.link)
@@ -986,7 +1003,7 @@ struct SyncSettingsSection: View {
         case .saveRecoveryKey(let key):
             Section("Save your recovery key") {
                 Text("You need this to read your meetings on another Mac or on the web. We can't show it again or reset it, because we never have it.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.callout)
                 Text(key)
                     .font(.system(.body, design: .monospaced))
                     .textSelection(.enabled)
@@ -996,6 +1013,7 @@ struct SyncSettingsSection: View {
                 }
                 Toggle("I saved it somewhere safe, like a password manager", isOn: $savedKey)
                 Button("Done") { sync.recoveryKeySaved() }
+                    .buttonStyle(.borderedProminent).tint(Dorado.dollar)
                     .disabled(!savedKey)
             }
         case .on:
@@ -1067,6 +1085,13 @@ struct SyncSettingsSection: View {
                 .font(.caption)
                 .foregroundStyle(sync.messageIsError ? .red : .secondary)
         }
+    }
+}
+
+private extension View {
+    /// A visible box: a plain field in a grouped form looks like static text.
+    func syncField() -> some View {
+        textFieldStyle(.roundedBorder).labelsHidden().multilineTextAlignment(.leading)
     }
 }
 
