@@ -422,7 +422,6 @@ struct MenuBarLabel: View {
 // MARK: - Menu bar content
 
 struct MenuBarView: View {
-    @AppStorage(OpenWindowShortcut.defaultsKey) private var openShortcutEnabled = true
     @Bindable var liveSession: LiveSessionViewModel
     @Bindable var settings: SettingsViewModel
     @Bindable var ollamaManager: OllamaManager
@@ -474,9 +473,7 @@ struct MenuBarView: View {
         // The auto-detect and auto-start switches live in Settings → Meeting
         // detection only: next to "Start" and "Open" they read as three ways to
         // start the app.
-        Button(openShortcutEnabled
-               && OpenWindowShortcut.shared.registrationError == nil
-               ? "Open MeetMouse    ⌃⌘M" : "Open MeetMouse") {
+        Button("Open MeetMouse") {
             openWindow(id: "main")
             NSApp.activate(ignoringOtherApps: true)
         }
